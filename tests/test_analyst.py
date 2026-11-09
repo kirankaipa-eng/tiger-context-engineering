@@ -76,6 +76,12 @@ def test_latest_is_the_last_period_with_a_number_not_the_last_row_of_the_calenda
     assert str(a.scope()["Calendar[Date]"]).startswith("2026-09")
 
 
+def test_a_key_written_as_the_catalog_lists_it_is_the_key(made):
+    _, kit, a = made()
+    out = a.compute([{"metrics": ["base:total_pmpm"], "order_by": "base:total_pmpm", "by": ["Member[State]"]}])
+    assert out.startswith("R1 ok") and kit.results[-1]["metrics"] == ["total_pmpm"]
+
+
 def test_the_step_the_answer_is_about_is_the_one_drawn(made):
     _, kit, a = made()
     a.compute([{"metrics": ["total_pmpm"], "by": ["Member[State]"], "show": True}, {"metrics": ["rx_pmpm"]}])
@@ -143,3 +149,25 @@ def test_a_question_is_one_loop_of_model_tools_model(made):
     assert lines[-1]["type"] == "result" and "Illinois" in lines[-1]["data"]["answer"]
     assert kit.results[-1]["by"] == ["Member[State]"]
     assert "Latest month with data" in str(model.seen[0][0].content)  # this turn's facts, in its system prompt
+
+
+def test_each_question_prints_its_trace_and_a_broken_tool_never_ends_the_answer(made, capsys, monkeypatch):
+    analyst, kit, a = made()
+    from insurance_context.agent_runtime import Orchestrator
+
+    def broken(self, steps):
+        raise ValueError("too many values to unpack (expected 1)")
+    monkeypatch.setattr(analyst.Analyst, "compute", broken)
+    model = Scripted([{"metrics": ["total_pmpm"], "show": True}], "I could not compute Total PMPM.")
+    tools, prompt, wrap = analyst.install(kit, a.folder)
+    orch = wrap(Orchestrator(api_key="k", base_url="u", model_name="m", system_prompt=prompt, tools=tools,
+                             chat_model=lambda http: model))
+
+    async def go():
+        return [json.loads(x) async for x in orch.stream("What is Total PMPM?", session_id="t")]
+    lines = asyncio.run(go())
+    assert lines[-1]["type"] == "result" and "could not" in lines[-1]["data"]["answer"]
+    err = capsys.readouterr().err
+    assert "[trace] What is Total PMPM?" in err
+    assert "refused: compute failed (ValueError: too many values to unpack (expected 1))" in err
+    assert "answer       I could not compute Total PMPM." in err

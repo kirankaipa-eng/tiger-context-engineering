@@ -11,11 +11,13 @@ import asyncio
 import contextvars
 import copy
 import functools
+import json
 import os
 import re
 import sys
 import threading
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
@@ -233,7 +235,9 @@ class Analyst:
         return "\n\n".join(f"R{first + i} {text}" for i, (text, _) in enumerate(done))
 
     def _one(self, step: dict) -> tuple[str, dict | None]:
-        metrics, by = list(step.get("metrics") or []), list(step.get("by") or [])
+        key = lambda k: k if k in self.layer.metrics or ":" not in str(k) else str(k).split(":", 1)[1]  # noqa: E731 - "prior:total_pmpm_py", as the catalog lists it
+        metrics, by = [key(k) for k in step.get("metrics") or []], list(step.get("by") or [])
+        step = {**step, **({"order_by": key(step["order_by"])} if step.get("order_by") else {})}
         if unknown := [k for k in metrics if k not in self.layer.metrics]:
             return f"refused: {', '.join(unknown)} is not a measure key. Use the keys listed.", None
         scope = self.scope_for(metrics)
@@ -326,6 +330,21 @@ def _num(v):
         return None
 
 
+TRACE_CHARS = 600  # of one tool's input or output in the trace; a refusal is printed whole
+
+
+def trace(question: str, t: dict) -> str:
+    """A question from end to end, in the server's log: each tool call, when it started, what went in and came out."""
+    brief = lambda v, n=TRACE_CHARS: (s if len(s := " ".join(str(v).split())) <= n else f"{s[:n]}...")  # noqa: E731
+    lines = [f"[trace] {brief(question)}"]
+    for at, name, given, got in t["steps"]:
+        lines.append(f"  {at:6.1f}s  {name:<12} in:  {brief(json.dumps(given, default=str))}")
+        for i, part in enumerate(str(got).split("\n\n")):  # each step of a compute on a line of its own
+            lines.append(f"  {'':7}  {'':<12} {'out:' if not i else '    '} {brief(part, 4000 if 'refused' in part else TRACE_CHARS)}")
+    lines.append(f"  {time.monotonic() - t['start']:6.1f}s  {'answer':<12} {brief(t['answer'])}")
+    return "\n".join(lines)
+
+
 def install(kit, folder=None):
     """(tools, system prompt, wrap), as the server builds the agent from them."""
     a = Analyst(kit, folder)
@@ -368,8 +387,17 @@ def install(kit, folder=None):
                 t["calls"] += 1
                 t["tools"].append(fn.__name__)
                 if t["calls"] > MAX_CALLS or time.monotonic() - t["start"] > TURN_SECONDS:
+                    t.setdefault("steps", []).append((time.monotonic() - t["start"], fn.__name__, kw, ENOUGH))
                     return ENOUGH
-            return await fn(ctx, **kw)
+            at = time.monotonic()
+            try:
+                out = await fn(ctx, **kw)
+            except Exception as exc:  # noqa: BLE001 - a tool that breaks is said to the model, never the end of the answer
+                print(f"[analyst] {fn.__name__} failed:\n{traceback.format_exc()}", file=sys.stderr, flush=True)
+                out = f"refused: {fn.__name__} failed ({type(exc).__name__}: {exc}). Answer from what you have."
+            if t is not None:
+                t.setdefault("steps", []).append((at - t["start"], fn.__name__, kw, out))
+            return out
         return run
 
     def wrap(orch):
@@ -381,14 +409,19 @@ def install(kit, folder=None):
                                                         http_async_client=http, max_retries=2, temperature=float(temp))
 
         async def stream(message, session_id="default", **kw):
-            t = {"calls": 0, "start": time.monotonic(), "n": 0, "tools": []}
+            t = {"calls": 0, "start": time.monotonic(), "n": 0, "tools": [], "steps": [], "answer": ""}
             TURN.set(t)
             try:
                 async for line in inner(message, session_id=session_id, system_prompt=f"{base}\n\n{await asyncio.to_thread(a.facts)}", **kw):
+                    if '"type": "result"' in line[:40] or '"type": "error"' in line[:40]:
+                        d = json.loads(line).get("data") or {}
+                        t["answer"] = d.get("answer") or (f"error: {d.get('message')}" if d.get("message") else t["answer"])
                     yield line
             finally:
                 print(f"[analyst] {time.monotonic() - t['start']:.1f}s, {t['calls']} tool calls: {', '.join(t['tools']) or 'none'}",
                       file=sys.stderr, flush=True)
+                if os.environ.get("DESK_TRACE", "on").lower() != "off":
+                    print(trace(message, t), file=sys.stderr, flush=True)
 
         orch.stream = stream
         return orch
