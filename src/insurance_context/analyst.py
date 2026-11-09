@@ -118,11 +118,13 @@ class Analyst:
             try:
                 reach = {c.split(":")[0] for c in self.layer.columns_for(k)}
                 rest = {c: v for c, v in fixed.items() if c.split(":")[0] in reach}
-                sql = self.layer.compile(k, [col], self.kit.resolve(rest)[0], dialect=self.kit.wh.dialect,
-                                         row_filters=self.kit.row_filters)
-                have = [r[0] for r in self.kit.wh.query(sql, bi.MAX_VALUES + 1)[1] if r[0] is not None and r[-1] not in (None, 0)]
-                if have:
-                    return last(have)
+                for where in ([rest, {}] if rest else [{}]):  # under the rest of the scope, else the data's own last
+                    sql = self.layer.compile(k, [col], self.kit.resolve(where)[0], dialect=self.kit.wh.dialect,
+                                             row_filters=self.kit.row_filters)
+                    have = [r[0] for r in self.kit.wh.query(sql, bi.MAX_VALUES + 1)[1]
+                            if r[0] is not None and r[-1] not in (None, 0)]
+                    if have:
+                        return last(have)
             except Exception as exc:  # noqa: BLE001 - then the column's own last value, under its table's scope
                 print(f"[analyst] scope {col}: no value with {k[0]} ({str(exc)[:140]})", file=sys.stderr, flush=True)
         table = col.split("[")[0]
@@ -256,7 +258,12 @@ class Analyst:
                 + (f" · owner's scope: {'; '.join(f'{c} = {v}' for c, v in scope.items())}" if scope else "")
                 + "".join(f" · {n}" for n in [*notes, *what_if]))
         if empty:
-            return head + self._why_empty(metrics, by, given, scope, step), record
+            try:
+                why = self._why_empty(metrics, by, given, scope, step)
+            except Exception as exc:  # noqa: BLE001 - a diagnosis that fails never costs the answer
+                print(f"[analyst] why empty: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                why = ""
+            return head + why, record
         table = bi._markdown(cols, [[bi._fmt(v) if c in metrics else str(v) for c, v in zip(cols, r)] for r in rows[:ROWS]])
         more = f"\n(more than {ROWS} rows; the first {ROWS} shown)" if len(rows) > ROWS else ""
         return f"{head}\n{table}{more}", record
@@ -278,7 +285,7 @@ class Analyst:
         tries = [[c] for c in scope] + ([list(scope)] if len(scope) > 1 else [])
         with ThreadPoolExecutor(AT_ONCE) as pool:
             got = list(pool.map(has, tries))
-        alone = [f"{c} = {scope[c]}" for (c,), ok in zip(tries, got) if ok]
+        alone = [f"{c} = {scope[c]}" for c, ok in zip(scope, got) if ok]  # the first len(scope) tries drop one each
         if alone:
             return f" · it has numbers without the owner's {' or without '.join(alone)}"
         if len(scope) > 1 and got[-1]:

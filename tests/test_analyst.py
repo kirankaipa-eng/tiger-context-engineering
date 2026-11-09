@@ -58,6 +58,14 @@ def test_an_empty_result_says_which_part_of_the_owners_scope_empties_it(made):
     assert "it has numbers without the owner's Member[Line of Business] = Medicare Advantage" in out
 
 
+def test_an_empty_result_under_a_scope_of_several_columns_names_the_one(made):
+    _, _, a = made("filters:\n  Member[Line of Business]: Medicare Advantage\n  Member[State]: TX\n"
+                   "  Member[Funding]: Government\n")
+    out = a.compute([{"metrics": ["total_pmpm"], "by": ["Member[Plan]"], "filters": {"Member[Age Band]": "0-17"}}])
+    assert out.startswith("R1 empty")
+    assert "without the owner's Member[Line of Business] = Medicare Advantage" in out
+
+
 def test_latest_is_the_last_period_with_a_number_not_the_last_row_of_the_calendar(made, tmp_path):
     import duckdb
 
