@@ -30,6 +30,8 @@ MEASURES = {
     "YoY": YOY,
     "Per Member": "[Total] * 12 / [Members]",  # a ratio: ISBLANK(CALCULATE([Per Member], ...)) reads its parts
     "CAGR Per Member": CAGR.replace("[Total]", "[Per Member]"),
+    "CAGR Caret": CAGR.replace("POWER(DIVIDE(_endValue, _startValue), 1 / _periods) - 1",
+                               "DIVIDE(_endValue, _startValue) ^ DIVIDE(1, _periods) - 1"),
     # VAR _t = [toggle] VAR _o = SWITCH(TRUE(), _t = 1, [m1], _t = 2, [m2]) RETURN IF(ISBLANK(_o), 0, _o)
     "Toggle": "SELECTEDVALUE(ST_Toggle[Id])",
     "Picked": "VAR _t = [Toggle] VAR _o = SWITCH(TRUE(), _t = 1, [Total], _t = 2, [Members]) RETURN IF(ISBLANK(_o), 0, _o)",
@@ -92,6 +94,7 @@ def test_a_year_slicer_growth_measure_computes_as_dax_does(layer):
     assert params["st_matrixyear"]["column"] == "Year" and params["st_matrixyear"]["default"] is None
     # CAGR: from the first year the question selects (here every year: 2022) to the slicer's year
     assert value(layer, "cagr", params={"st_matrixyear": 2024}) == pytest.approx((210 / 100) ** 0.5 - 1)
+    assert value(layer, "cagr_caret", params={"st_matrixyear": 2024}) == pytest.approx((210 / 100) ** 0.5 - 1)  # ^
     assert value(layer, "cagr", params={"st_matrixyear": 2024},
                  where={"Dim_MonthYear[Year]": [2023, 2024]}) == pytest.approx(210 / 150 - 1)
     # by year on the rows (the matrix): each row keeps only its own year, so the start or the end is blank: 0

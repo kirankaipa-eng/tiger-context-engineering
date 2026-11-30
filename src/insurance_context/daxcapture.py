@@ -650,6 +650,8 @@ def _value(ctx: _Ctx, node, owner: str) -> str:
         return "{" + ctx.keys[name] + "}"
     if kind == "bin":
         op = node[1]
+        if op == "^":  # DAX's power operator, as POWER(a, b)
+            return f"power({_value(ctx, node[2], owner)}, {_value(ctx, node[3], owner)})"
         if op not in ("+", "-", "*", "/"):
             if op == "&":
                 raise Unsupported("presentation", "joins text for display")
