@@ -27,6 +27,7 @@ from fastapi.responses import StreamingResponse
 from insurance_context import llm
 from insurance_context.bi_agent import ASKER, BIToolkit, _shown_by, _tree, describe, metric_needs, parameters
 from insurance_context.bilayer import BILayer, LayerError, Warehouse, parse_ref
+from insurance_context.biontiq import engine_from_env
 from insurance_context.daxcapture import coverage_data
 
 MAX_ROWS = 500
@@ -53,6 +54,7 @@ class Loaded:
             try:
                 self._kit = BIToolkit(self.layer, Warehouse.open(self.folder, self.layer), max_rows=MAX_ROWS)
                 self._kit.analyses, self._kit.folder = self.folder / "analyses", self.folder
+                self._kit.engine = engine_from_env(self.folder, self.layer, self._kit.wh)  # ENGINE=ontiq
                 self.data_error = None
             except Exception as exc:  # noqa: BLE001 - browsing works without data; say why numbers do not
                 self.data_error = str(exc)

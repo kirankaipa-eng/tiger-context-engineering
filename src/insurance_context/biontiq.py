@@ -1,0 +1,356 @@
+"""ontiq as the analyst's engine: a query in the layer's terms answered by `ontiq serve`, in the layer's shape.
+
+    engine = OntiqEngine(folder, layer, warehouse)          # <folder>/ontiq/ holds biossie's output
+    engine.unconverted(metrics) -> [(key, reason)]          # what ontiq has no form for
+    engine.query(metrics, by, where, ...) -> (columns, rows, request text)
+
+The spec is docs/powerbi/ONTIQ_SPEC.md, "Answering through ontiq". Columns come back as the layer names
+them (`Table[Column]`, `Table[Column]:grain`, metric keys) and periods as the layer writes them (2024,
+2024-Q1, 2024-03, dates for week and day), so the tools and the page do not know which engine ran.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import threading
+from itertools import pairwise
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+import yaml
+
+from .bilayer import BILayer, LayerError, parse_ref
+
+_COL = re.compile(r"\{('(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_ ]*)\[([^\]]+)\]\}")
+_TIME = {"dateTime", "date"}
+
+
+class OntiqEngine:
+    def __init__(self, folder: str | Path, layer: BILayer, warehouse, binary: str | None = None):
+        out = Path(folder) / "ontiq"
+        conv = out / "conversion.yaml"
+        if not conv.exists():
+            raise LayerError(f"ENGINE=ontiq: no converted model at {out}; run "
+                             f"`python -m insurance_context.biossie {folder} --out {out} --ontiq <binary>`")
+        self.layer, self.conv = layer, yaml.safe_load(conv.read_text(encoding="utf-8"))
+        model = out / self.conv["ossie"]
+        doc = yaml.safe_load(model.read_text(encoding="utf-8"))
+        self.declares, self.windowed = _declared_params(doc), _windowed(doc)
+        self.cmd = [binary or os.environ.get("ONTIQ_BIN") or "ontiq", "serve", "--stdio", "--model", str(model), *_data_args(warehouse)]
+        self._proc: subprocess.Popen | None = None
+        self._lock = threading.Lock()
+
+    # ------------------------------------------------------------ what ontiq can answer
+
+    def ref(self, key: str) -> dict | None:
+        """The ontiq metric reference for a capture key, or None when it has no ontiq form."""
+        r, seen = self.conv["metrics"].get(key), set()
+        while r and "value_of" in r and r["value_of"] not in seen:  # a display measure asks what it shows
+            seen.add(r["value_of"])
+            r = self.conv["metrics"].get(r["value_of"])
+        if not r or "metric" not in r:
+            return None
+        return {"metric": r["metric"]} | ({"variation": r["variation"]} if "variation" in r else {})
+
+    def unconverted(self, metrics: list[str]) -> list[tuple[str, str]]:
+        out = []
+        for k in metrics:
+            if self.ref(k) is None:
+                r = self.conv["metrics"].get(k) or {}
+                out.append((k, r.get("skipped") or r.get("inlined") and "a what-if value, not a measure"
+                            or "not in the converted model"))
+        return out
+
+    # ------------------------------------------------------------ the request
+
+    def request(self, metrics: list[str], by: list[str] | None = None, where: dict | None = None,
+                top: int | None = None, order_by: str | None = None, ascending: bool = False,
+                params: dict | None = None, row_filters: dict[str, str] | None = None) -> tuple[dict, list[str]]:
+        """The ontiq request for a layer query, and notes the result must carry."""
+        by, where, notes = list(by or []), dict(where or {}), []
+        req: dict = {"metrics": [], "dimensions": []}
+        for i, k in enumerate(metrics):
+            r = self.ref(k)
+            if r is None:
+                raise LayerError(f"{k} has no ontiq form")
+            req["metrics"].append(r | {"alias": f"m{i}"})
+        for i, d in enumerate(by):
+            t, c, g = parse_ref(d)
+            req["dimensions"].append({"field": self.field(t, c)} | ({"grain": g} if g else {}) | {"alias": f"d{i}"})
+        context, result, time_range = [], [], None
+        if not any(parse_ref(d)[2] for d in by) and any(r["metric"] in self.windowed for r in req["metrics"]):
+            one = [d for d, v in where.items() if parse_ref(d)[2] and not isinstance(v, (list, tuple, set))
+                   or parse_ref(d)[2] and len(v) == 1]
+            if one:  # a window under one period, not grouped by it: asked by that period, the column dropped
+                t, c, g = parse_ref(one[0])
+                req["dimensions"].append({"field": self.field(t, c), "grain": g, "alias": "t0"})
+        for d, v in where.items():
+            t, c, g = parse_ref(d)
+            f = self.field(t, c)
+            if not g:
+                context.append(_condition(f, v, self._type(t, c)))
+                continue
+            spans = sorted(_period(p, g) for p in (v if isinstance(v, (list, tuple, set)) else [v]))
+            joined = all(a[1] == b[0] for a, b in pairwise(spans))
+            grouped = d in by
+            if time_range is None and (joined or grouped):
+                time_range = {"field": f, "start": spans[0][0].isoformat(), "end": spans[-1][1].isoformat()}
+                if not joined:  # the periods asked, not those between them
+                    result.append(f"d{by.index(d)} IN ({', '.join(_lit(s, True) for s, _ in spans)})")
+            else:
+                context.append("(" + " OR ".join(f"({f} >= {_lit(s, True)} AND {f} < {_lit(e, True)})"
+                                                 for s, e in spans) + ")")
+                if any(self.layer.metrics.get(k, {}).get("time") for k in self._leaves(metrics)):
+                    notes.append(f"{d} is not one run of periods, so windows see only the periods asked")
+        for cond in (row_filters or {}).values():  # row-level security, on every part that reaches it
+            context.append("(" + _COL.sub(lambda m: self.field(_table(m.group(1)), m.group(2)), cond) + ")")
+        o: dict = {}
+        if context:
+            o["context_filter"] = " AND ".join(context)
+        if time_range:
+            o["time_range"] = time_range
+        if result:
+            o["result_filter"] = " AND ".join(result)
+        if order_by:
+            key = f"m{metrics.index(order_by)}" if order_by in metrics else f"d{by.index(order_by)}" if order_by in by \
+                else None
+            if key is None:
+                raise LayerError(f"order_by {order_by!r} is neither an asked metric nor a grouped column")
+            o["order_by"] = [{"key": key, "desc": not ascending}]
+        if top is not None:
+            o["limit"] = int(top)
+        declared = set().union(*(self.declares.get(r["metric"], set()) for r in req["metrics"]))
+        names = {p: (self.conv.get("parameters") or {}).get(p, {}).get("name", p) for p in params or {}}
+        bound = {names[p]: v for p, v in (params or {}).items() if names[p] in declared}
+        if bound:
+            o["params"] = bound
+        if o:
+            req["ontiq"] = o
+        return req, notes
+
+    def field(self, table: str, column: str) -> str:
+        f = self.conv["fields"].get(f"{table}[{column}]")
+        if not f:
+            raise LayerError(f"{table}[{column}] is not a field of the converted model")
+        return f
+
+    def _type(self, table: str, column: str) -> str | None:
+        return ((self.layer.tables.get(table) or {}).get("columns") or {}).get(column, {}).get("type")
+
+    def _leaves(self, metrics: list[str]) -> list[str]:
+        out = []
+        for k in metrics:
+            try:
+                out += self.layer.leaves(k)
+            except Exception:  # noqa: BLE001 - only used to word a note
+                out.append(k)
+        return out
+
+    # ------------------------------------------------------------ running it
+
+    def query(self, metrics: list[str], by: list[str] | None = None, where: dict | None = None,
+              top: int | None = None, order_by: str | None = None, ascending: bool = False,
+              params: dict | None = None, row_filters: dict[str, str] | None = None,
+              limit: int | None = None) -> tuple[list[str], list[tuple], str, list[str]]:
+        """Columns, rows (at most `limit`), the request as text, and notes. Raises LayerError with
+        ontiq's code and message when it refuses."""
+        by = list(by or [])
+        req, notes = self.request(metrics, by, where, top, order_by, ascending, params, row_filters)
+        env = self.send(req)
+        if not env.get("ok"):
+            d = next((x for x in env.get("diagnostics", []) if x.get("severity") == "error"),
+                     (env.get("diagnostics") or [{"code": "?", "message": "no answer"}])[0])
+            hint = ""
+            if d.get("code") == "K2021":  # a window needs its period as a grouped column
+                periods = [x for x in (where or {}) if parse_ref(x)[2]]
+                hint = (f"; group by {periods[0]} to see each period" if periods else
+                        "; group by a date column with a grain, e.g. Calendar[Date]:month")
+            raise LayerError(f"ontiq {d.get('code')}: {d.get('message')}{hint}")
+        res = env["result"]
+        names = {f"d{i}": d for i, d in enumerate(by)} | {f"m{i}": k for i, k in enumerate(metrics)}
+        cols = [names.get(c, c) for c in res["columns"]]
+        grains = {f"d{i}": parse_ref(d)[2] for i, d in enumerate(by)}
+        times = {f"d{i}": self._type(*parse_ref(d)[:2]) in _TIME for i, d in enumerate(by)}
+        keep = [i for i, c in enumerate(res["columns"]) if c != "t0"]  # t0: the period a window was asked by
+        cols = [cols[i] for i in keep]
+        rows = []
+        for r in res["rows"][:limit] if limit else res["rows"]:
+            rows.append(tuple(_number(r[i]) if res["columns"][i].startswith("m")
+                              else _period_out(r[i], grains.get(res["columns"][i]), times.get(res["columns"][i]))
+                              for i in keep))
+        notes += [f"ontiq: {d['message']}" for d in env.get("diagnostics", []) if d.get("severity") == "warning"]
+        return cols, rows, json.dumps(req), notes
+
+    def send(self, req: dict) -> dict:
+        line = json.dumps({"command": "run", "request": req}) + "\n"
+        with self._lock:
+            for attempt in (1, 2):  # a session that died is started again, once
+                if self._proc is None or self._proc.poll() is not None:
+                    self._proc = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                  stderr=subprocess.DEVNULL, text=True)
+                try:
+                    self._proc.stdin.write(line)
+                    self._proc.stdin.flush()
+                    out = self._proc.stdout.readline()
+                    if out:
+                        return json.loads(out)
+                except (BrokenPipeError, OSError):
+                    pass
+                self._proc = None
+                if attempt == 2:
+                    raise LayerError("ontiq stopped answering")
+        raise AssertionError("unreachable")
+
+    def close(self) -> None:
+        with self._lock:
+            if self._proc and self._proc.poll() is None:
+                self._proc.stdin.close()
+                self._proc.wait(timeout=5)
+            self._proc = None
+
+
+def engine_from_env(folder: str | Path, layer: BILayer, warehouse) -> OntiqEngine | None:
+    """The ontiq engine when ENGINE=ontiq, else None (the layer answers)."""
+    if os.environ.get("ENGINE", "").lower() != "ontiq":
+        return None
+    binary = os.environ.get("ONTIQ_BIN")
+    if not binary or not Path(binary).exists():
+        raise LayerError("ENGINE=ontiq: set ONTIQ_BIN to the ontiq binary")
+    return OntiqEngine(folder, layer, warehouse, binary)
+
+
+# ------------------------------------------------------------------ helpers
+
+def _data_args(wh) -> list[str]:
+    if wh.kind == "databricks":
+        path = wh.http_path or ""
+        if "/warehouses/" not in path:
+            raise LayerError("ENGINE=ontiq on Databricks: DATABRICKS_HTTP_PATH must end in /warehouses/<id>")
+        return ["--databricks", os.environ.get("ONTIQ_DATABRICKS_PROFILE", "DEFAULT"),
+                "--warehouse", path.rstrip("/").rsplit("/", 1)[-1]]
+    return ["--db", str(wh.target)]
+
+
+def _declared_params(doc: dict) -> dict[str, set[str]]:
+    """Per ontiq metric name, the parameters it declares itself or through its compose members and filter base."""
+    metrics = {m["name"]: m for m in doc.get("metrics", [])}
+    for d in doc.get("datasets", []):
+        metrics |= {f"{d['name']}.{m['name']}": m for m in d.get("metrics", [])}
+
+    def data(m):
+        return next((e["data"] for e in m.get("nonportable_extensions", []) if e.get("vendor_name") == "ONTIQ"), {})
+
+    memo: dict[str, set[str]] = {}
+
+    def walk(name: str, seen: frozenset) -> set[str]:
+        if name in memo or name in seen or name not in metrics:
+            return memo.get(name, set())
+        d = data(metrics[name])
+        out = {p["name"] for p in d.get("params", [])}
+        if "compose" in d:
+            for ref in re.findall(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)?", d["compose"]["expr"]):
+                out |= walk(ref, seen | {name})
+        if "filter" in d:
+            out |= walk(d["filter"]["base"], seen | {name})
+        memo[name] = out
+        return out
+    return {n: walk(n, frozenset()) for n in metrics}
+
+
+def _windowed(doc: dict) -> set[str]:
+    """The ontiq metrics that hold a window themselves or through compose members and filter bases."""
+    metrics = {m["name"]: m for m in doc.get("metrics", [])}
+
+    def data(m):
+        return next((e["data"] for e in m.get("nonportable_extensions", []) if e.get("vendor_name") == "ONTIQ"), {})
+
+    def has(name: str, seen: frozenset) -> bool:
+        if name in seen or name not in metrics:
+            return False
+        d = data(metrics[name])
+        if "window" in d:
+            return True
+        refs = re.findall(r"[a-z][a-z0-9_]*", d["compose"]["expr"]) if "compose" in d else []
+        refs += [d["filter"]["base"]] if "filter" in d else []
+        return any(has(r, seen | {name}) for r in refs)
+    return {n for n in metrics if has(n, frozenset())}
+
+
+def _table(t: str) -> str:
+    return t[1:-1].replace("''", "'") if t.startswith("'") else t
+
+
+def _lit(v, as_date: bool = False) -> str:
+    if isinstance(v, bool):
+        return "TRUE" if v else "FALSE"
+    if isinstance(v, (int, float)) and not as_date:
+        return repr(v)
+    if isinstance(v, (date, datetime)) or as_date:
+        text = v.isoformat() if isinstance(v, (date, datetime)) else str(v)
+        return f"TIMESTAMP '{text.replace('T', ' ')}'" if len(text) > 10 else f"DATE '{text}'"
+    return "'" + str(v).replace("'", "''") + "'"
+
+
+def _condition(field: str, value, typ: str | None) -> str:
+    is_date = typ in _TIME
+    if isinstance(value, (list, tuple, set)):
+        vals = [x for x in value if x is not None]
+        cond = f"{field} IN ({', '.join(_lit(x, is_date and isinstance(x, str)) for x in vals)})" if vals else ""
+        if len(vals) < len(list(value)):
+            cond = f"({cond} OR {field} IS NULL)" if cond else f"{field} IS NULL"
+        return cond
+    if value is None:
+        return f"{field} IS NULL"
+    return f"{field} = {_lit(value, is_date and isinstance(value, str))}"
+
+
+def _period(p, grain: str) -> tuple[date, date]:
+    """A period as the layer writes it -> [start, end)."""
+    s = str(p).strip()
+    if grain == "year":
+        y = int(s[:4])
+        return date(y, 1, 1), date(y + 1, 1, 1)
+    if grain == "quarter":
+        m = re.fullmatch(r"(\d{4})-?Q([1-4])", s, re.IGNORECASE)
+        if not m:
+            raise LayerError(f"a quarter is written 2024-Q1, not {s!r}")
+        y, q = int(m.group(1)), int(m.group(2))
+        return date(y, 3 * q - 2, 1), (date(y, 3 * q + 1, 1) if q < 4 else date(y + 1, 1, 1))
+    if grain == "month":
+        y, m = int(s[:4]), int(s[5:7])
+        return date(y, m, 1), (date(y, m + 1, 1) if m < 12 else date(y + 1, 1, 1))
+    d = date.fromisoformat(s[:10])
+    if grain == "week":
+        d -= timedelta(days=d.weekday())
+        return d, d + timedelta(days=7)
+    if grain == "day":
+        return d, d + timedelta(days=1)
+    raise LayerError(f"no period grain {grain!r}")
+
+
+def _number(v):
+    if isinstance(v, str):
+        try:
+            return int(v) if re.fullmatch(r"-?\d+", v) else float(v)
+        except ValueError:
+            return v
+    return v
+
+
+def _period_out(v, grain: str | None, is_time: bool):
+    """A dimension value from ontiq as the layer writes it."""
+    if v is None or not isinstance(v, str) or not (grain or is_time) or not re.match(r"\d{4}-\d{2}-\d{2}", v):
+        return v
+    d = date.fromisoformat(v[:10])
+    if grain == "year":
+        return d.year
+    if grain == "quarter":
+        return f"{d.year}-Q{(d.month - 1) // 3 + 1}"
+    if grain == "month":
+        return v[:7]
+    if grain in ("week", "day"):
+        return d
+    return datetime.fromisoformat(v) if len(v) > 10 else d

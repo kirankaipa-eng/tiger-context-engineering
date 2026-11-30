@@ -121,9 +121,8 @@ class Analyst:
                 reach = {c.split(":")[0] for c in self.layer.columns_for(k)}
                 rest = {c: v for c, v in fixed.items() if c.split(":")[0] in reach}
                 for where in ([rest, {}] if rest else [{}]):  # under the rest of the scope, else the data's own last
-                    sql = self.layer.compile(k, [col], self.kit.resolve(where)[0], dialect=self.kit.wh.dialect,
-                                             row_filters=self.kit.row_filters)
-                    have = [r[0] for r in self.kit.wh.query(sql, bi.MAX_VALUES + 1)[1]
+                    have = [r[0] for r in self.kit.measure(k, [col], self.kit.resolve(where)[0],
+                                                           limit=bi.MAX_VALUES + 1)[1]
                             if r[0] is not None and r[-1] not in (None, 0)]
                     if have:
                         return last(have)
@@ -174,9 +173,9 @@ class Analyst:
             with ThreadPoolExecutor(AT_ONCE) as pool:
                 self._values = {c: v for c, v in pool.map(held, cols) if v is not None}
             if (col := self.date_column()) and (k := self.headline()):
-                sql = self.layer.compile(k, [f"{col}:month"], self.kit.resolve(self.scope_for(k))[0],
-                                         dialect=self.kit.wh.dialect, row_filters=self.kit.row_filters)
-                have = [str(r[0])[:7] for r in self.kit.wh.query(sql, 5000)[1] if r[-1] is not None]
+                have = [str(r[0])[:7] for r in self.kit.measure(k, [f"{col}:month"],
+                                                                self.kit.resolve(self.scope_for(k))[0], limit=5000)[1]
+                        if r[-1] is not None]
                 self._latest = max(have) if have else None
         except Exception as exc:  # noqa: BLE001 - the prompt then says less; questions still run
             print(f"[analyst] warming: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
@@ -245,11 +244,10 @@ class Analyst:
         try:
             params, what_if = self.kit.resolve_params(metrics, step.get("params"))
             where, notes = self.kit.resolve({**given, **scope})
-            sql = self.layer.compile(metrics, by, where, step.get("top"), step.get("order_by"), bool(step.get("ascending")),
-                                     dialect=self.kit.wh.dialect, row_filters=self.kit.row_filters,
-                                     **({"params": params} if params else {}))
             began = time.monotonic()
-            cols, rows = self.kit.wh.query(sql, limit=ROWS + 1)
+            cols, rows, sql, ran = self.kit.measure(metrics, by, where, step.get("top"), step.get("order_by"),
+                                                    bool(step.get("ascending")), params, ROWS + 1)
+            notes = [*notes, *ran]
         except Exception as exc:  # noqa: BLE001 - what the model gets back to fix
             return f"refused: {exc}", None
         ms = int((time.monotonic() - began) * 1000)
@@ -280,9 +278,8 @@ class Analyst:
         def has(drop):
             try:
                 where = self.kit.resolve({**given, **{c: v for c, v in scope.items() if c not in drop}})[0]
-                sql = self.layer.compile(metrics, by, where, step.get("top"), step.get("order_by"), bool(step.get("ascending")),
-                                         dialect=self.kit.wh.dialect, row_filters=self.kit.row_filters)
-                cols, rows = self.kit.wh.query(sql, limit=ROWS + 1)
+                cols, rows, _, _ = self.kit.measure(metrics, by, where, step.get("top"), step.get("order_by"),
+                                                    bool(step.get("ascending")), limit=ROWS + 1)
                 return any(v not in (None, 0) for r in rows for c, v in zip(cols, r) if c in metrics)
             except Exception:  # noqa: BLE001 - not known is not said
                 return None

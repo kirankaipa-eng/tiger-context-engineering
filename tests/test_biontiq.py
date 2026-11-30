@@ -1,0 +1,214 @@
+"""ontiq as the analyst's engine (docs/powerbi/ONTIQ_SPEC.md, "Answering through ontiq"): the translation of a
+query, and the same answers through both engines. Tests that run ontiq need ONTIQ_BIN."""
+
+import copy
+import json
+import os
+import shutil
+from pathlib import Path
+
+import pytest
+
+from insurance_context.bi_agent import BIToolkit
+from insurance_context.bilayer import BILayer, LayerError
+from insurance_context.biontiq import OntiqEngine
+from insurance_context.biossie import export
+from insurance_context.bisynth import build
+from insurance_context.biwarehouse import Warehouse
+
+from test_metricview import SPEC
+
+ONTIQ = os.environ.get("ONTIQ_BIN")
+needs_ontiq = pytest.mark.skipif(not (ONTIQ and Path(ONTIQ).exists()), reason="set ONTIQ_BIN to an ontiq binary")
+DEMO = Path(__file__).resolve().parents[1] / "build" / "pbi" / "plains-health"
+
+
+def _spec():
+    spec = copy.deepcopy(SPEC)  # DuckDB reserves the catalog name main
+    for t in spec["tables"].values():
+        t["table"] = t["table"].replace("main.", "pilot.", 1)
+    return spec
+
+
+@pytest.fixture
+def shop(tmp_path):
+    """The shop model with synthetic rows and its converted model at <folder>/ontiq."""
+    layer = BILayer(_spec())
+    build(layer, tmp_path / "pilot.duckdb", rows=1000)
+    export(layer, tmp_path / "ontiq", ontiq=ONTIQ, capture=tmp_path)
+    return tmp_path, layer
+
+
+# ------------------------------------------------------------------ the translation (no ontiq run)
+
+@pytest.fixture
+def engine(tmp_path):
+    layer = BILayer(_spec())
+    export(layer, tmp_path / "ontiq")
+    wh = Warehouse("local", str(tmp_path / "pilot.duckdb"))
+    return OntiqEngine(tmp_path, layer, wh, binary="ontiq")
+
+
+def test_metrics_and_columns_are_aliased_and_a_rank_is_its_variation(engine):
+    req, _ = engine.request(["net_sales", "store_rank", "label"], ["Store[Store Name]", "Calendar[Date]:month"])
+    assert req["metrics"] == [{"metric": "net_sales", "alias": "m0"},
+                              {"metric": "net_sales", "variation": "rank_store_store_name", "alias": "m1"},
+                              {"metric": "net_sales", "alias": "m2"}]  # a display measure asks what it shows
+    assert req["dimensions"] == [{"field": "store.store_name", "alias": "d0"},
+                                 {"field": "calendar.date", "grain": "month", "alias": "d1"}]
+
+
+def test_column_filters_and_row_filters_are_context_conditions(engine):
+    req, _ = engine.request(["net_sales"], [], {"Store[Type]": "External", "Store[Store Name]": ["North", None],
+                                                "Sales[Amount]": 5},
+                            row_filters={"Store": "{Store[Type]} <> 'Closed'"})
+    assert req["ontiq"]["context_filter"] == ("store.type = 'External' AND (store.store_name IN ('North') OR "
+                                              "store.store_name IS NULL) AND sales.amount = 5 AND "
+                                              "(store.type <> 'Closed')")
+
+
+def test_periods_are_a_time_range_and_gaps_are_kept_out(engine):
+    req, _ = engine.request(["net_sales_ytd"], ["Calendar[Date]:month"], {"Calendar[Date]:month": ["2024-03", "2024-04"]})
+    assert req["ontiq"] == {"time_range": {"field": "calendar.date", "start": "2024-03-01", "end": "2024-05-01"}}
+    req, _ = engine.request(["net_sales"], ["Calendar[Date]:month"], {"Calendar[Date]:month": ["2024-06", "2023-06"]})
+    assert req["ontiq"] == {"time_range": {"field": "calendar.date", "start": "2023-06-01", "end": "2024-07-01"},
+                            "result_filter": "d0 IN (DATE '2023-06-01', DATE '2024-06-01')"}
+    req, notes = engine.request(["net_sales_ytd"], [], {"Calendar[Date]:quarter": ["2024-Q1", "2024-Q3"]})
+    assert req["ontiq"]["context_filter"] == ("((calendar.date >= DATE '2024-01-01' AND calendar.date < DATE '2024-04-01') "
+                                              "OR (calendar.date >= DATE '2024-07-01' AND calendar.date < DATE '2024-10-01'))")
+    assert notes == ["Calendar[Date]:quarter is not one run of periods, so windows see only the periods asked"]
+    req, _ = engine.request(["net_sales"], [], {"Calendar[Date]:year": 2024})
+    assert req["ontiq"]["time_range"] == {"field": "calendar.date", "start": "2024-01-01", "end": "2025-01-01"}
+
+
+def test_order_top_and_only_the_parameters_a_metric_declares(engine):
+    req, _ = engine.request(["discounted", "net_sales"], ["Store[Type]"], top=3, order_by="net_sales", ascending=True,
+                            params={"discount": 20})
+    assert req["ontiq"] == {"order_by": [{"key": "m1", "desc": False}], "limit": 3, "params": {"discount": 20}}
+    req, _ = engine.request(["net_sales"], params={"discount": 20})
+    assert "ontiq" not in req  # net_sales declares none: ontiq refuses an unused binding (K2026)
+
+
+def test_what_ontiq_has_no_form_for_is_named_with_the_reason(engine):
+    assert engine.unconverted(["net_sales", "top3", "discount_value"]) == [
+        ("top3", engine.conv["metrics"]["top3"]["skipped"]), ("discount_value", "a what-if value, not a measure")]
+    with pytest.raises(LayerError, match="top3 has no ontiq form"):
+        engine.request(["top3"])
+
+
+# ------------------------------------------------------------------ the same answers, with ontiq
+
+def _cells(cols, rows, metrics):
+    keys = [i for i, c in enumerate(cols) if c not in metrics]
+    return {(tuple(str(r[i]) for i in keys), c): float(v or 0) for r in rows for c, v in zip(cols, r) if c in metrics}
+
+
+WINDOWS = {"net_sales_ytd", "net_sales_pm", "net_sales_py"}
+
+
+def _differ(got: dict, want: dict) -> tuple[list, list]:
+    """Cells that differ, less the two known differences on ontiq's side (the spec's "Known differences"):
+    ontiq's cumulative in the undated month, and a window cell ontiq leaves out because its group has no rows
+    in that period (Power BI takes the periods from the calendar). Returns (unexplained, known)."""
+    bad = [k for k in set(got) | set(want) if got.get(k, 0.0) != pytest.approx(want.get(k, 0.0), rel=1e-9, abs=1e-9)]
+    known = [k for k in bad if k[1] in WINDOWS and (k[0][-1:] == ("None",) and want.get(k) is None or k not in got)]
+    return [k for k in bad if k not in known], known
+
+
+@needs_ontiq
+def test_measure_answers_alike_through_both_engines(shop):
+    folder, layer = shop
+    wh = Warehouse("local", str(folder / "pilot.duckdb"))
+    base, kit = BIToolkit(layer, wh), BIToolkit(layer, wh)
+    kit.engine = OntiqEngine(folder, layer, wh, ONTIQ)
+    names = [r[0] for r in wh.query('SELECT DISTINCT "store name" FROM shop.store ORDER BY 1')[1]][:2]
+    asks = [(m, by, w) for m in (["net_sales"], ["external"], ["share"], ["discounted"], ["net_sales_ytd"],
+                                 ["net_sales_pm"], ["net_sales", "external"])
+            for by in ([], ["Store[Type]"], ["Calendar[Date]:month"])
+            for w in ({}, {"Store[Type]": "External"}, {"Store[Store Name]": names}, {"Calendar[Date]:month": "2024-03"},
+                      {"Calendar[Date]:month": ["2024-03", "2024-06"]})]
+    asks += [(["store_rank"], ["Store[Store Name]"], {}), (["store_rank"], ["Store[Store Name]"], {"Store[Type]": "External"})]
+    alike = both_refuse = beyond = 0
+    known, refused = [], []
+    for metrics, by, where in asks:
+        try:
+            want = base.measure(metrics, by, where, limit=1000)
+        except Exception:  # noqa: BLE001
+            want = None
+        try:
+            got = kit.measure(metrics, by, where, limit=1000)
+        except LayerError as e:
+            if want is not None:  # a window over periods that are not one run, not grouped by them
+                assert "K2021" in str(e) and "group by Calendar[Date]:month" in str(e), (metrics, by, where, e)
+                refused.append((metrics, by, where))
+                continue
+            both_refuse += 1
+            continue
+        assert got[0] == (want[0] if want else got[0]) and got[2].startswith("{") and not got[3]
+        if want is None:  # ontiq answers a window under one period that the layer only answers grouped by it
+            period = next(d for d in where if ":" in d)
+            grouped = base.measure(metrics, [*by, period], where, limit=1000)
+            at = [r[:len(by)] + r[len(by) + 1:] for r in grouped[1]]  # the period column taken out
+            bad, _ = _differ(_cells(*got[:2], metrics), _cells(got[0], at, metrics))
+            assert not bad, (metrics, by, where, bad)
+            beyond += 1
+            continue
+        bad, explained = _differ(_cells(*got[:2], metrics), _cells(*want[:2], metrics))
+        assert not bad, f"{metrics} by {by} where {where}: {bad[:3]}"
+        if explained:
+            known.append((metrics, by, where))
+            continue
+        alike += 1
+    assert alike >= 80 and both_refuse > 0 and beyond == 2
+    assert known and all("Calendar[Date]:month" in by or any(":" in d for d in where) for _, by, where in known)
+    assert all(m == ["net_sales_pm"] and isinstance(w["Calendar[Date]:month"], list) for m, _, w in refused)
+
+
+@needs_ontiq
+def test_row_filters_narrow_alike(shop):
+    folder, layer = shop
+    wh = Warehouse("local", str(folder / "pilot.duckdb"))
+    rls = {"Store": "{Store[Type]} = 'External'"}
+    base, kit = BIToolkit(layer, wh, row_filters=rls), BIToolkit(layer, wh, row_filters=rls)
+    kit.engine = OntiqEngine(folder, layer, wh, ONTIQ)
+    for metrics, by in ((["net_sales"], []), (["share"], ["Calendar[Date]:month"]), (["net_sales"], ["Store[Store Name]"])):
+        want, got = base.measure(metrics, by), kit.measure(metrics, by)
+        assert _cells(*got[:2], metrics) == pytest.approx(_cells(*want[:2], metrics))
+
+
+@needs_ontiq
+def test_a_step_with_an_unconverted_metric_is_the_layers_and_says_so(shop):
+    folder, layer = shop
+    wh = Warehouse("local", str(folder / "pilot.duckdb"))
+    kit = BIToolkit(layer, wh)
+    kit.engine = OntiqEngine(folder, layer, wh, ONTIQ)
+    cols, _, text, notes = kit.measure(["net_sales", "top3"], ["Store[Store Name]"])
+    assert cols == ["Store[Store Name]", "net_sales", "top3"] and text.lstrip().upper().startswith(("WITH", "SELECT"))
+    assert notes == [f"computed by the capture's compiler: top3 has no ontiq form "
+                     f"({kit.engine.conv['metrics']['top3']['skipped']})"]
+
+
+@needs_ontiq
+def test_the_analyst_answers_alike_on_the_demo_model(tmp_path):
+    if not (DEMO / "pilot.duckdb").exists():
+        pytest.skip("the demo model is not built here")
+    from insurance_context import analyst
+
+    for name in ("capture.yaml", "pilot.duckdb", "pilot.duckdb.about"):
+        if (DEMO / name).exists():
+            shutil.copy(DEMO / name, tmp_path / name)
+    layer = BILayer.load(tmp_path)
+    export(layer, tmp_path / "ontiq", ontiq=ONTIQ, capture=tmp_path)
+    steps = [{"metrics": ["total_pmpm"], "by": ["Member[State]"]},
+             {"metrics": ["total_pmpm"], "filters": {"Member[Line of Business]": "Commercial"}},
+             {"metrics": ["total_pmpm"], "by": ["Calendar[Date]:month"], "filters": {"Calendar[Date]:year": 2024}}]
+    outs = []
+    for engine in (False, True):
+        kit = BIToolkit(layer, Warehouse.open(tmp_path, layer))
+        kit.engine = OntiqEngine(tmp_path, layer, kit.wh, ONTIQ) if engine else None
+        a = analyst.Analyst(kit, tmp_path)
+        a._ready.wait()
+        outs.append([a._one(s) for s in steps])
+    for (text0, rec0), (text1, rec1) in zip(*outs):
+        assert text1 == text0  # the same rows, written the same way
+        assert json.loads(rec1["sql"])["metrics"] and rec0["sql"].lstrip().upper().startswith(("WITH", "SELECT"))

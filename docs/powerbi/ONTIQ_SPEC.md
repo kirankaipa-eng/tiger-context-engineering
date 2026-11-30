@@ -130,3 +130,74 @@ Both differences are on ontiq's side of the comparison and are reported, not con
 - **A cumulative window in the undated bucket.** Facts with a NULL or orphan date land in a NULL month. There
   ontiq's cumulative gives that bucket's own sum, where DAX gives BLANK. ontiq's offsets give NULL there, as DAX
   does. `test_on_synthetic_rows_ontiq_answers_what_the_layer_computes` pins this, so it fails when ontiq changes.
+- **A window cell for a period in which its group has no rows.** Example: year-to-date by store type and month,
+  where one type had sales in January and February but none in March. Power BI takes the periods from the calendar,
+  so it shows the running total in March. ontiq takes them from the group's own rows, so it leaves March out.
+  Offsets behave the same way. Every cell both engines return is equal.
+
+Each of these differences would be closed in ontiq behind a model opt-in (Power BI semantics on, today's
+behaviour by default); the converter turns it on, so Power BI stays the ground truth.
+
+## Answering through ontiq (the analyst's engine)
+
+With `ENGINE=ontiq`, the analyst's numbers come from ontiq; without it (the default), from the capture's compiler,
+as today. The model, the tools, the prompts and the page are unchanged: only what turns a query into rows changes.
+
+**Setup.** The converted model is in `<capture>/ontiq/` (`biossie <capture> --out <capture>/ontiq --ontiq BIN`).
+`ONTIQ_BIN` names the binary. ontiq reads the same data as the warehouse the analyst already opened:
+- the local stand-in: `--db <capture>/<catalog>.duckdb`;
+- Databricks: `--databricks $ONTIQ_DATABRICKS_PROFILE` (default `DEFAULT`) and `--warehouse` set to the id at the end
+  of `DATABRICKS_HTTP_PATH`.
+
+A missing model, binary or warehouse is an error when the toolkit opens, never a silent fall back to the layer.
+
+**The seam.** `BIToolkit.measure(metrics, by, where, top, order_by, ascending, params, limit)` returns
+`(columns, rows, text)`. Every place that compiled and ran metrics calls it:
+- `compute` and `explain` in `bi_agent`
+- `_one`, `_why_empty`, `_latest_of` and `_warm` in `analyst`
+
+`text` is the SQL (layer) or the ontiq request (ontiq), kept in the step's record and the trace. Column-value
+lookups (`_values_sql`) stay on the warehouse.
+
+**One ontiq session per toolkit.** `ontiq serve --stdio` is started once and kept. Requests are one line each,
+under a lock, since the analyst runs steps in parallel. A session that dies is restarted once for the next request.
+
+**Translating a query.** Results come back in the layer's shape:
+- columns `Table[Column]` (or `Table[Column]:grain`) and the metric keys;
+- periods as the layer writes them: `2024`, `2024-Q1`, `2024-03`, dates for week and day.
+
+| Layer | ontiq request |
+|---|---|
+| metric key | `{metric, alias: key}` from `conversion.yaml`. A rank is `{metric, variation, alias}`; a display measure asks the metric it shows. |
+| `by` `T[C]` / `T[C]:grain` | dimension `{field, grain?, alias}` |
+| `where` on a column | a conjunct of `ontiq.context_filter`: `field = v`, `field IN (…)`, `field IS NULL`. It applies to each part of the query that reaches the field (Power BI: a filter leaves an unrelated table alone). |
+| `where` on `T[C]:grain` | `ontiq.time_range` from the first period's start to the last period's end, so windows read the periods before it. When the periods are not contiguous and the dimension is grouped, `ontiq.result_filter` also keeps only the asked periods. When they are not contiguous and it is not grouped, the query is a context condition per period (windows then see only those periods; the result says so). |
+| a window metric under one period of `T[C]:grain`, not grouped by it | that period is added as a dimension (alias `t0`) and its column dropped from the result: the answer for that period, as Power BI gives it in a cell filtered to it |
+| a window metric under several periods that are not one run, not grouped | refused by ontiq (K2021), the message saying to group by that period column: adding up per-period windows is right only for some measures |
+| `top`, `order_by`, `ascending` | `ontiq.order_by` on the alias (`desc` unless ascending), `ontiq.limit` |
+| `params` | `ontiq.params`, only the parameters a requested metric declares (through its members and bases) |
+| `row_filters` (RLS) | further conjuncts of `ontiq.context_filter`, `{T[C]}` written as fields: it narrows every part whose rows reach the table, as the layer's row filters do |
+
+**What ontiq cannot answer.** A step whose metrics are not all converted is answered by the layer. Its result says
+`computed by the capture's compiler: <metric> has no ontiq form (<reason>)`, so the answer and the trace show which
+engine gave each number. A refusal by ontiq of a converted metric is returned as the step's refusal, with ontiq's
+code and message, never retried on the layer: ground truth means one engine per number, said.
+
+**Acceptance (A).** Each criterion is a test in `tests/test_biontiq.py`.
+
+1. The translation of every row of the table above, as unit tests on request JSON.
+2. On the shop model with `bisynth` data, `measure` answers the same through both engines, cell for cell, for each
+   combination of:
+   - metrics: plain, cross-table filter, window, compose, rank;
+   - grouping: none, a column, a month;
+   - filters: none, a column, a list, a month, two non-contiguous months, a row filter.
+
+   Allowed exceptions:
+   - the known differences;
+   - the two rows above where one engine answers and the other refuses:
+     - year-to-date under one month, not grouped by month: the layer refuses, and ontiq's answer equals the layer's
+       grouped answer for that month;
+     - an offset under two non-contiguous months: ontiq refuses, saying how to ask.
+3. `Analyst._one` with `ENGINE=ontiq` returns the same text as with the layer for a plain step, apart from the
+   engine note. Its record holds the ontiq request.
+4. A step mixing a converted and an unconverted metric is answered by the layer, with the note.

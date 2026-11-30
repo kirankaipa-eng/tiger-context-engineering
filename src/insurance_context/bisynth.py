@@ -225,6 +225,10 @@ def build(layer: BILayer, db: str | Path, rows: int = 2000, seed: int = 7) -> di
             counts[table] = len(values)
     finally:
         con.close()
+    first = month_ends()[0]
+    Path(str(db) + ".about").write_text(  # what the data is, said wherever the warehouse is described
+        f"synthetic data from bisynth (seed {seed}), not real rows: {first:%b %Y} to {LAST:%b %Y}, "
+        f"{rows} rows per fact table", encoding="utf-8")
     return counts
 
 

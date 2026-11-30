@@ -39,6 +39,7 @@ def test_the_same_seed_gives_the_same_rows(tmp_path):
 def test_keys_join_except_the_deliberate_orphans(tmp_path):
     counts = build(BILayer(_spec()), tmp_path / "pilot.duckdb", rows=1000)
     assert counts["Sales"] == 1000 and counts["Calendar"] == 36
+    assert (tmp_path / "pilot.duckdb.about").read_text().startswith("synthetic data from bisynth (seed 7), not real rows")
     con = duckdb.connect(str(tmp_path / "pilot.duckdb"), read_only=True)
     assert con.execute("SELECT count(*) = count(DISTINCT id) FROM shop.store").fetchone()[0]
     assert con.execute("SELECT count(*) = count(DISTINCT d) FROM shop.calendar").fetchone()[0]

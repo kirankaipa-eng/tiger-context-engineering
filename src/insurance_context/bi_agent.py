@@ -228,6 +228,29 @@ class BIToolkit:
         self.folder: Path | None = None
         self.who = "someone"
         self._snaps: dict[str, tuple[Path, dict]] = {}
+        self.engine = None  # biontiq.OntiqEngine when ENGINE=ontiq: it computes what it has a form for
+
+    def measure(self, metrics: list[str], by: list[str] | None = None, where: dict | None = None,
+                top: int | None = None, order_by: str | None = None, ascending: bool = False,
+                params: dict | None = None, limit: int | None = None,
+                traced: bool = False) -> tuple[list[str], list[tuple], str, list[str]]:
+        """Metrics computed: columns, rows (at most `limit`), the query as text (SQL, or the ontiq request) and
+        notes the result must carry. ontiq answers when it is the engine and has every metric; otherwise the
+        layer does, and with ontiq as the engine the notes say so (docs/powerbi/ONTIQ_SPEC.md)."""
+        gaps = self.engine.unconverted(metrics) if self.engine else []
+        if self.engine and not gaps:
+            cols, rows, text, notes = self.engine.query(metrics, by, where, top, order_by, ascending, params,
+                                                        self.row_filters, limit)
+            if traced:
+                self.last = {"sql": text, "rows": len(rows)}
+                if self.on_query:
+                    self.on_query(self.last)
+            return cols, rows, text, notes
+        sql = self.layer.compile(metrics, by, where, top, order_by, ascending, dialect=self.wh.dialect,
+                                 row_filters=self.row_filters, **({"params": params} if params else {}))
+        cols, rows = self._query(sql, limit) if traced else self.wh.query(sql, limit=limit)
+        notes = [f"computed by the capture's compiler: {k} has no ontiq form ({why})" for k, why in gaps]
+        return cols, rows, sql, notes
 
     def _query(self, sql: str, limit: int) -> tuple[list[str], list[tuple]]:
         import time
@@ -390,10 +413,9 @@ class BIToolkit:
         try:
             params, what_if = self.resolve_params(metrics, params)
             filters, notes = self.resolve(filters)
-            extra = {"params": params} if params else {}  # a compiler without what-if never sees the argument
-            sql = self.layer.compile(metrics, by, filters, top, order_by, ascending, dialect=self.wh.dialect,
-                                     row_filters=self.row_filters, **extra)
-            cols, rows = self._query(sql, self.max_rows + 1)
+            cols, rows, sql, ran = self.measure(metrics, by, filters, top, order_by, ascending, params,
+                                              self.max_rows + 1, traced=True)
+            notes += ran
         except Exception as exc:  # noqa: BLE001 - a bad column or a warehouse error goes back to the agent
             return f"Error: {exc}"
         shown = rows[:self.max_rows]
@@ -418,6 +440,8 @@ class BIToolkit:
         out += "\n\nDefinitions (captured from the Power BI measures; for your reasoning, not to repeat unless asked):\n" + "\n".join(
             f"- {k}: {describe(self.layer, k)}" for k in metrics) + \
             "".join(f"\n  - {k}: {describe(self.layer, k)}" for k in sorted(leaves - set(metrics)))
+        if sql.startswith("{"):  # ontiq answered: the request it ran
+            return out + f"\n\nontiq request:\n{sql}"
         return out + f"\n\nSQL ({self.wh.dialect}):\n{sql}"
 
     def _splits(self, metric: str, period: str) -> list[str]:
@@ -452,9 +476,7 @@ class BIToolkit:
         label = self.layer.metrics[metric].get("label", metric)
 
         def by(cols: list[str], w: dict) -> tuple[str, list[str], list[tuple]]:
-            sql = self.layer.compile([metric], [*cols, period], {**w, period: [now, before]},
-                                     dialect=self.wh.dialect, row_filters=self.row_filters)
-            c, r = self.wh.query(sql, limit=2000)
+            c, r, sql, _ = self.measure([metric], [*cols, period], {**w, period: [now, before]}, limit=2000)
             return sql, c, r
 
         def change(rows, n: int) -> dict:  # value -> (before, now), n: how many leading columns name it
@@ -481,8 +503,7 @@ class BIToolkit:
         def swing(w2: dict) -> float:
             """The median change from one period to the next over the year up to `now`, under `w2`."""
             try:
-                rows2 = self.wh.query(self.layer.compile([metric], [period], w2, dialect=self.wh.dialect,
-                                                         row_filters=self.row_filters), limit=2000)[1]
+                rows2 = self.measure([metric], [period], w2, limit=2000)[1]
             except Exception:  # noqa: BLE001 - without history there is no usual swing
                 return 0.0
             vals = [float(r[1] or 0) for r in sorted(rows2, key=lambda r: str(r[0])) if str(r[0]) <= now][-13:]
@@ -490,8 +511,7 @@ class BIToolkit:
             return out[len(out) // 2] if out else 0.0
 
         try:  # every period of the metric, so a part with no rows in a period counts it as 0
-            periods = sorted({str(r[0]) for r in self.wh.query(self.layer.compile(
-                [metric], [period], where, dialect=self.wh.dialect, row_filters=self.row_filters), limit=5000)[1]})
+            periods = sorted({str(r[0]) for r in self.measure([metric], [period], where, limit=5000)[1]})
         except Exception:  # noqa: BLE001
             periods = []
         past = [p for p in periods if p < before][-12:]
@@ -504,9 +524,7 @@ class BIToolkit:
             if len(past) < 6:
                 return True  # too little history to test; the disproportion alone decides
             try:
-                rows2 = self.wh.query(self.layer.compile([metric], [period], {**w2, period: past},
-                                                         dialect=self.wh.dialect, row_filters=self.row_filters),
-                                      limit=2000)[1]
+                rows2 = self.measure([metric], [period], {**w2, period: past}, limit=2000)[1]
             except Exception:  # noqa: BLE001
                 return False
             got = {str(r[0]): float(r[1] or 0) for r in rows2}
@@ -529,8 +547,7 @@ class BIToolkit:
         def grain(d: str) -> int:  # how many values a column has in the model (finer = more)
             if d not in distinct:
                 try:
-                    distinct[d] = len(self.wh.query(self.layer.compile([metric], [d], dialect=self.wh.dialect,
-                                                                       row_filters=self.row_filters), limit=5000)[1])
+                    distinct[d] = len(self.measure([metric], [d], limit=5000)[1])
                 except Exception:  # noqa: BLE001
                     distinct[d] = 0
             return distinct[d]
