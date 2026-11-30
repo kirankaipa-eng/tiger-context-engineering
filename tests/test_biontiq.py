@@ -182,7 +182,7 @@ def test_measure_answers_alike_through_both_engines(shop):
             continue
         alike += 1
     assert alike >= 80 and both_refuse > 0 and beyond == 2
-    assert known and all("Calendar[Date]:month" in by or any(":" in d for d in where) for _, by, where in known)
+    assert not known  # Power BI semantics on: no difference left on ontiq's side
     assert all(m == ["net_sales_pm"] and isinstance(w["Calendar[Date]:month"], list) for m, _, w in refused)
 
 
@@ -288,3 +288,30 @@ def test_removals_answer_alike_under_filters_on_the_removed_column(shop):
                 assert not bad, (metrics, by, where, bad[:3])
                 alike += 1
     assert alike == 36
+
+
+@needs_ontiq
+def test_without_powerbi_semantics_ontiq_keeps_its_own_rules(tmp_path):
+    layer = BILayer(_spec())
+    build(layer, tmp_path / "pilot.duckdb", rows=1000)
+    export(layer, tmp_path / "ontiq", ontiq=ONTIQ, capture=tmp_path, powerbi=False)
+    wh = Warehouse("local", str(tmp_path / "pilot.duckdb"))
+    base, kit = BIToolkit(layer, wh), BIToolkit(layer, wh)
+    kit.engine = OntiqEngine(tmp_path, layer, wh, ONTIQ)
+    assert kit.engine.conv["powerbi_semantics"] is False
+    by = ["Store[Type]", "Calendar[Date]:month"]
+    got, want = kit.measure(["net_sales_ytd"], by), base.measure(["net_sales_ytd"], by)
+    _, gaps = _differ(_cells(*got[:2], ["net_sales_ytd"]), _cells(*want[:2], ["net_sales_ytd"]))
+    assert gaps  # months a store type has no rows in are left out, as ontiq's design says
+    assert not any("periods of" in f for f in got[3])
+
+
+@needs_ontiq
+def test_power_bi_behaviour_ontiq_applies_is_a_footnote_in_the_models_words(shop):
+    folder, layer = shop
+    wh = Warehouse("local", str(folder / "pilot.duckdb"))
+    kit = BIToolkit(layer, wh)
+    kit.engine = OntiqEngine(folder, layer, wh, ONTIQ)
+    foot = kit.measure(["net_sales_ytd"], ["Store[Type]", "Calendar[Date]:month"])[3]
+    assert "The periods of Calendar[Date] come from every period in the result: a Store[Type] with no rows in a " \
+           "period shows the window values there" in foot

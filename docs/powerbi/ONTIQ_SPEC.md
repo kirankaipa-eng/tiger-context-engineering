@@ -124,25 +124,25 @@ Each criterion is a test in `tests/test_biossie.py` or `tests/test_bisynth.py`. 
 
 ## Known differences
 
-Both differences are on ontiq's side of the comparison and are reported, not converted around.
+ontiq follows Power BI wherever these differed, through two opt-ins the converter turns on by default:
+- `compose.unreachable: repeat`: a formula part that cannot reach a column asked by repeats its value across it
+  (ontiq warns K2053);
+- model-level `window_cells: calendar`: a window's periods come from the calendar, so a group with no rows in a
+  period still shows its running total there (ontiq warns K2054).
 
-- **A formula mixing a fact that reaches the dimension with one that does not.** For example, pharmacy paid over
-  member months, by a member-coverage column. DAX (and the layer) repeat the unrelated part's grand total in every
-  group. ontiq refuses with K2014.
-- **A cumulative window in the undated bucket.** Facts with a NULL or orphan date land in a NULL month. There
-  ontiq's cumulative gives that bucket's own sum, where DAX gives BLANK. ontiq's offsets give NULL there, as DAX
-  does. `test_on_synthetic_rows_ontiq_answers_what_the_layer_computes` pins this, so it fails when ontiq changes.
+ontiq also fixed the third difference unconditionally: a cumulative window reads NULL in the undated month.
+`biossie --no-powerbi-semantics` writes a model with ontiq's own rules instead (`conversion.yaml`
+`powerbi_semantics: false`). Each warning ontiq gives becomes a footnote, in the model's names.
+
+What is left:
+- **A formula part that cannot reach a column and is a level of detail.** Example: `DIVIDE([x],
+  CALCULATE(DISTINCTCOUNT(Calendar[Date]), ALL('Calendar')))` by a product column. ontiq repeats only plain and
+  filter parts, so it still refuses (K2014) where Power BI repeats. This is an ontiq follow-up.
 - **A (blank) row under a filter on its own table.** Example: sales whose store is unknown, grouped by store
   name, with a filter on store type, for a measure that removes the store-type filter (ALL). The layer keeps a
   (blank) store row. Power BI does not, because the filter on `Store[Type]` removes Store's blank row (its type is
   blank), and ontiq does not either. This one is on the layer's side; the test pins it.
-- **A window cell for a period in which its group has no rows.** Example: year-to-date by store type and month,
-  where one type had sales in January and February but none in March. Power BI takes the periods from the calendar,
-  so it shows the running total in March. ontiq takes them from the group's own rows, so it leaves March out.
-  Offsets behave the same way. Every cell both engines return is equal.
-
-Each of these differences would be closed in ontiq behind a model opt-in (Power BI semantics on, today's
-behaviour by default); the converter turns it on, so Power BI stays the ground truth.
+- **Rolling windows in the undated month** read that bucket's own value (ontiq follow-up; no model here uses one).
 
 ## Answering through ontiq (the analyst's engine)
 
@@ -210,8 +210,9 @@ under the result's chart, always visible. They are, in this order:
    Power BI has no default for and the question does not bind it, the query is refused, naming the parameter and
    its choices, as the layer refuses it. The model's default is the converter's placeholder, which exists only so
    ontiq loads.
-4. Power BI behaviour ontiq applied (its warnings), in its words. For example, a measure repeated across a grouping
-   its table cannot reach, or periods filled from the calendar.
+4. Power BI behaviour ontiq applied (its warnings K2053 and K2054), with ontiq's names turned back into the
+   model's. For example: "The periods of Calendar[Date] come from every period in the result: a Store[Type] with
+   no rows in a period shows the window values there".
 5. How periods were read: windows that saw only the periods asked.
 
 The model is told that footnotes are on screen, and to mention one only when it changes what a number means.

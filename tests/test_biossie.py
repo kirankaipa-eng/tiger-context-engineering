@@ -56,6 +56,9 @@ def test_measures_become_metrics_windows_and_composes(out):
     assert _ontiq(doc, "net_sales_ytd")["window"] == {"type": "cumulative", "reset": "year"}
     disc = _ontiq(doc, "discounted")
     assert disc["compose"]["expr"] == "(net_sales * (1 - ((PARAM('discount') / nullif(100, 0)))))"
+    assert disc["compose"]["unreachable"] == "repeat"  # Power BI: a part that cannot reach a column repeats
+    assert doc["nonportable_extensions"][0]["data"]["window_cells"] == "calendar"
+    assert conv["powerbi_semantics"] is True
     assert disc["params"] == [{"name": "discount", "type": "int", "min": 0, "max": 50, "default": 10}]
     assert "inlined" in conv["metrics"]["discount_value"]
 
@@ -127,9 +130,11 @@ def _parity(layer, conv, model: Path, db: Path, dims: list[str], params: dict) -
     """How many answers ontiq and the capture's compiler gave alike; fails on any other outcome than
     alike or both refusing (a window asked without a date grain)."""
     res = parity(layer, conv, model, db, dims, params, ONTIQ)
-    # Known difference 1 (docs/powerbi/ONTIQ_SPEC.md): a formula whose part cannot reach the column asked by;
-    # Power BI repeats that part's total, ontiq refuses (K2014) until the converter turns on its Power BI mode.
-    problems = [p for p in res["problems"] if not ("ontiq K2014" in p[2] and "cannot reach dataset" in p[2])]
+    # ontiq follow-up: a formula part that cannot reach a column repeats (Power BI semantics) only when it is a
+    # plain or filter metric. WIF Units Returned divides by CALCULATE(DISTINCTCOUNT(Calendar[Date]),
+    # ALL('Calendar')), a level of detail, so by Product it is still refused (K2014) where Power BI repeats it.
+    lod_part = {"wif_units_returned", "wif_units_returned_average"}
+    problems = [p for p in res["problems"] if not (p[0] in lod_part and "ontiq K2014" in p[2])]
     assert not problems, problems
     return res["match"]
 
@@ -187,8 +192,6 @@ def test_on_synthetic_rows_ontiq_answers_what_the_layer_computes(tmp_path):
     conv = yaml.safe_load((tmp_path / "o" / "conversion.yaml").read_text())
     res = parity(layer, conv, tmp_path / "o" / conv["ossie"], tmp_path / "pilot.duckdb",
                  ["Store[Type]", "Calendar[Date]:month"], {"discount": 20}, ONTIQ)
-    # One known difference, from the orphan dates: for the undated month ontiq's cumulative window
-    # gives that bucket's own sum where DAX (and the layer) give BLANK; its offsets give NULL there.
-    assert [(k, d) for k, d, _ in res["problems"]] == [("net_sales_ytd", "Calendar[Date]:month")]
-    assert "e.g. None: ontiq" in res["problems"][0][2] and "layer None" in res["problems"][0][2]
-    assert res["match"] == 14  # 7 metrics x 3 asks, less the 6 windows asked without a month and that one
+    # the orphan dates' undated month included: ontiq's cumulative reads NULL there, as DAX gives BLANK
+    assert not res["problems"], res["problems"]
+    assert res["match"] == 15  # 7 metrics x 3 asks, less the 6 windows asked without a month

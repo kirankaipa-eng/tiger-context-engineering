@@ -77,8 +77,8 @@ def _payload(d: dict) -> dict:
 
 
 class _Model:
-    def __init__(self, layer: BILayer):
-        self.layer = layer
+    def __init__(self, layer: BILayer, powerbi: bool = True):
+        self.layer, self.powerbi = layer, powerbi
         self.datasets: dict[str, dict] = {}   # Power BI table -> Ossie dataset
         self.field: dict[tuple[str, str], str] = {}  # (table, column) -> dataset.field
         self.time_fields: set[str] = set()
@@ -343,6 +343,8 @@ class _Model:
         first = lead.get("_qualified") or lead["expression"]["sql"]
         doc["expression"] = {"sql": first}  # ontiq's K1427 fix replaces it with the portable expansion
         data: dict = {"compose": {"expr": expr, "fill": 0}}  # DAX: BLANK is 0 in arithmetic (BLANK + 5 = 5)
+        if self.powerbi:  # a member that cannot reach a column asked by repeats its value, as Power BI shows it
+            data["compose"]["unreachable"] = "repeat"
         if params:
             data["params"] = [self.params[p] for p in dict.fromkeys(params)]
         doc["nonportable_extensions"] = _ext(data)
@@ -393,12 +395,18 @@ class _Model:
                "datasets": datasets, "relationships": self.relationships,
                "metrics": [{k: v for k, v in m.items() if not k.startswith("_")}
                            for m in self.metrics.values() if "_dataset" not in m]}
+        model: dict = {}
         if self.variations:
-            doc["nonportable_extensions"] = _ext({"variations": list(self.variations.values())})
+            model["variations"] = list(self.variations.values())
+        if self.powerbi and any("window" in _payload(m) for m in self.metrics.values()):
+            model["window_cells"] = "calendar"  # a window's periods from the calendar, as Power BI's visuals show
+        if model:
+            doc["nonportable_extensions"] = _ext(model)
         return doc
 
     def conversion(self, ossie: str, portable: str, connect: dict) -> dict:
         return {"model": self.layer.model, "ossie": ossie, "portable": portable, "connect": connect,
+                "powerbi_semantics": self.powerbi,
                 "metrics": {k: self.result.get(k, {"skipped": "not reached"}) for k in self.layer.metrics},
                 "fields": {f"{t}[{c}]": f for (t, c), f in self.field.items()},
                 "parameters": {p: {"default_assumed": (self.layer.spec["parameters"][p].get("default") is None)} | d
@@ -538,12 +546,13 @@ def connect(layer: BILayer, folder: Path | None, model: str) -> dict:
     return out
 
 
-def export(layer: BILayer, out: str | Path, ontiq: str | None = None, capture: str | Path | None = None) -> list[Path]:
+def export(layer: BILayer, out: str | Path, ontiq: str | None = None, capture: str | Path | None = None,
+           powerbi: bool = True) -> list[Path]:
     """Writes <model>.ontiq.yaml, <model>.ossie.yaml and conversion.yaml; returns their paths in that
     order. `capture` is the capture folder, where a stand-in pilot.duckdb may be."""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    m = _Model(layer)
+    m = _Model(layer, powerbi)
     m.add_datasets()
     m.add_relationships()
     m.convert_all()
@@ -664,6 +673,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("capture", help="a folder with capture.yaml (ictx pbi import --out)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--ontiq", help="the ontiq binary, to validate and plan every metric (or ONTIQ_BIN)")
+    ap.add_argument("--no-powerbi-semantics", dest="powerbi", action="store_false",
+                    help="ontiq's own behaviour where it differs from Power BI (a formula part that cannot reach a "
+                         "column refuses; a window shows only periods with rows), instead of Power BI's")
     ap.add_argument("--check", nargs="*", metavar="DIM",
                     help="then compare every metric, alone and by each Table[Column][:grain], with the capture's "
                          "compiler on the capture's pilot.duckdb (needs ontiq)")
@@ -671,7 +683,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="a what-if value for --check (default: each parameter's ontiq default)")
     a = ap.parse_args(argv)
     layer = BILayer.load(a.capture)
-    files = export(layer, a.out, a.ontiq, capture=a.capture)
+    files = export(layer, a.out, a.ontiq, capture=a.capture, powerbi=a.powerbi)
     conv = yaml.safe_load(files[2].read_text(encoding="utf-8"))
     print(summary(conv))
     for f in files:

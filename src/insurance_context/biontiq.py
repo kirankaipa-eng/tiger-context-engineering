@@ -161,6 +161,18 @@ class OntiqEngine:
                 raise LayerError(f"the measure reads {label}, which the report gives no default: pass "
                                  f"params={{'{p}': <a value{choices}>}}")
 
+    def said(self, message: str) -> str:
+        """An ontiq message in the model's own words: `dataset.field` as Table[Column], a metric as its label."""
+        cols = {f: c for c, f in self.conv["fields"].items()}
+        labels = {r["metric"]: (self.layer.metrics.get(k) or {}).get("label", k)
+                  for k, r in self.conv["metrics"].items() if "metric" in r and "variation" not in r}
+
+        def one(m: re.Match) -> str:
+            x = m.group(1)
+            return cols.get(x) or labels.get(x) or x
+        out = re.sub(r"`([^`]+)`", one, message)
+        return out[:1].upper() + out[1:]
+
     def field(self, table: str, column: str) -> str:
         f = self.conv["fields"].get(f"{table}[{column}]")
         if not f:
@@ -213,7 +225,7 @@ class OntiqEngine:
                               else _period_out(r[i], grains.get(res["columns"][i]), times.get(res["columns"][i]))
                               for i in keep))
         foot = ["Computed by ontiq from the converted Power BI model."]
-        foot += [d["message"] for d in env.get("diagnostics", []) if d.get("severity") == "warning"]
+        foot += [self.said(d["message"]) for d in env.get("diagnostics", []) if d.get("severity") == "warning"]
         return cols, rows, json.dumps(req), foot + notes
 
     def send(self, req: dict) -> dict:
