@@ -604,6 +604,10 @@ def parity(layer: BILayer, conv: dict, model: Path, db: Path, dims: list[str], p
         s = None if v is None else str(v)
         return s[:7] if s and len(s) >= 7 and s[4] == "-" else s
 
+    from .biontiq import _declared_params
+
+    declares = _declared_params(yaml.safe_load(Path(model).read_text(encoding="utf-8")))
+    names = {p: (conv.get("parameters") or {}).get(p, {}).get("name", p) for p in params}
     asks = [(k, r["metric"], d) for k, r in conv["metrics"].items()
             if "metric" in r and not r.get("hidden") and "variation" not in r for d in [None, *dims]]
     proc = subprocess.Popen([binary, "serve", "--stdio", "--model", str(model), "--db", str(db)],
@@ -625,9 +629,8 @@ def parity(layer: BILayer, conv: dict, model: Path, db: Path, dims: list[str], p
                 f = conv["fields"][f"{t}[{c}]"]
                 dim = [{"field": f, "grain": g} if g else f]
             req = {"metrics": [name], "dimensions": dim}
-            env = ask(req | ({"ontiq": {"params": params}} if params else {}))
-            if params and not env["ok"] and env["diagnostics"][0]["code"] == "K2026":  # it reads none of them
-                env = ask(req)
+            bound = {names[p]: v for p, v in params.items() if names[p] in declares.get(name, set())}
+            env = ask(req | ({"ontiq": {"params": bound}} if bound else {}))
             try:
                 want = {key(r[0]) if d else None: num(r[-1])
                         for r in con.execute(layer.compile([k], by=[d] if d else [], params=params)).fetchall()}
@@ -635,7 +638,7 @@ def parity(layer: BILayer, conv: dict, model: Path, db: Path, dims: list[str], p
             except Exception as e:  # noqa: BLE001 - any refusal of the compiler or the database
                 want, lerr = None, f"{type(e).__name__}: {str(e)[:160]}"
             if not env["ok"]:
-                diag = env["diagnostics"][0]
+                diag = next((x for x in env["diagnostics"] if x.get("severity") == "error"), env["diagnostics"][0])
                 out["both_refuse" if lerr else "only_ontiq_refuses"] += 1
                 if not lerr:
                     problems.append((k, d, f"ontiq {diag['code']}: {diag['message'][:160]}"))

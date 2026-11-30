@@ -225,7 +225,8 @@ class OntiqEngine:
                               else _period_out(r[i], grains.get(res["columns"][i]), times.get(res["columns"][i]))
                               for i in keep))
         foot = ["Computed by ontiq from the converted Power BI model."]
-        foot += [self.said(d["message"]) for d in env.get("diagnostics", []) if d.get("severity") == "warning"]
+        foot += [self.said(d["message"]) for d in env.get("diagnostics", [])  # what shaped this result (K2xxx), not
+                 if d.get("severity") == "warning" and str(d.get("code", "")).startswith("K2")]  # notes on the model
         return cols, rows, json.dumps(req), foot + notes
 
     def send(self, req: dict) -> dict:
