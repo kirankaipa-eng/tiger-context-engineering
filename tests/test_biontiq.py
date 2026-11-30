@@ -104,6 +104,7 @@ def _cells(cols, rows, metrics):
 
 
 WINDOWS = {"net_sales_ytd", "net_sales_pm", "net_sales_py"}
+ENGINE = "Computed by ontiq from the converted Power BI model."
 
 
 def _differ(got: dict, want: dict) -> tuple[list, list]:
@@ -144,7 +145,8 @@ def test_measure_answers_alike_through_both_engines(shop):
                 continue
             both_refuse += 1
             continue
-        assert got[0] == (want[0] if want else got[0]) and got[2].startswith("{") and not got[3]
+        assert got[0] == (want[0] if want else got[0]) and got[2].startswith("{")
+        assert got[3][:2] == [ENGINE, "Synthetic data, not real rows."]
         if want is None:  # ontiq answers a window under one period that the layer only answers grouped by it
             period = next(d for d in where if ":" in d)
             grouped = base.measure(metrics, [*by, period], where, limit=1000)
@@ -184,8 +186,8 @@ def test_a_step_with_an_unconverted_metric_is_the_layers_and_says_so(shop):
     kit.engine = OntiqEngine(folder, layer, wh, ONTIQ)
     cols, _, text, notes = kit.measure(["net_sales", "top3"], ["Store[Store Name]"])
     assert cols == ["Store[Store Name]", "net_sales", "top3"] and text.lstrip().upper().startswith(("WITH", "SELECT"))
-    assert notes == [f"computed by the capture's compiler: top3 has no ontiq form "
-                     f"({kit.engine.conv['metrics']['top3']['skipped']})"]
+    assert notes == [f"Computed by the capture's compiler: top3 has no ontiq form "
+                     f"({kit.engine.conv['metrics']['top3']['skipped']}).", "Synthetic data, not real rows."]
 
 
 @needs_ontiq
@@ -210,5 +212,37 @@ def test_the_analyst_answers_alike_on_the_demo_model(tmp_path):
         a._ready.wait()
         outs.append([a._one(s) for s in steps])
     for (text0, rec0), (text1, rec1) in zip(*outs):
-        assert text1 == text0  # the same rows, written the same way
+        body = lambda t: t.split("\nfootnotes (on screen under the chart): ")  # noqa: E731
+        assert body(text1)[0] == body(text0)[0]  # the same rows, written the same way
+        assert body(text1)[1] == ENGINE + " Synthetic data, not real rows." and rec1["footnotes"][0] == ENGINE
+        assert body(text0)[1] == "Synthetic data, not real rows."  # the demo's rows are generated
         assert json.loads(rec1["sql"])["metrics"] and rec0["sql"].lstrip().upper().startswith(("WITH", "SELECT"))
+
+
+@needs_ontiq
+def test_a_what_if_value_nobody_chose_is_footnoted(shop):
+    folder, layer = shop
+    wh = Warehouse("local", str(folder / "pilot.duckdb"))
+    kit = BIToolkit(layer, wh)
+    kit.engine = OntiqEngine(folder, layer, wh, ONTIQ)
+    kit.engine.conv["parameters"]["discount"]["default_assumed"] = True  # as for a slicer with no default
+    *_, foot = kit.measure(["discounted"])
+    assert "Discount = 10: assumed, the report sets no default" in foot
+    *_, foot = kit.measure(["discounted"], params={"discount": 20})
+    assert not any("assumed" in f for f in foot)
+    *_, foot = kit.measure(["net_sales"])
+    assert not any("assumed" in f for f in foot)  # net_sales declares no parameter
+
+
+@needs_ontiq
+def test_the_pages_compute_answers_through_the_engine(shop, monkeypatch):
+    from context_studio import pbi_app
+
+    folder, layer = shop
+    wh = Warehouse("local", str(folder / "pilot.duckdb"))
+    kit = BIToolkit(layer, wh)
+    kit.engine = OntiqEngine(folder, layer, wh, ONTIQ)
+    monkeypatch.setattr(pbi_app, "_model", lambda mid: type("M", (), {"kit": lambda self: kit, "layer": layer})())
+    out = pbi_app.compute("shop", {"metrics": ["net_sales"], "by": ["Store[Type]"]})
+    assert out["sql"].startswith("{") and out["footnotes"][0] == ENGINE
+    assert out["columns"] == ["Store[Type]", "net_sales"]

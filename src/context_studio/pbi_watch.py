@@ -93,12 +93,16 @@ class Budgeted:
             return False
         return True
 
-    def query(self, sql: str, limit: int | None = None):
+    def charge(self) -> None:
+        """One query against the budget: the warehouse's, or ontiq's when it is the engine."""
         with self._count:
             if self.spent >= self.budget:
                 self.over = True
                 raise OverBudget(f"this run has used its {self.budget:,} warehouse queries")
             self.spent += 1
+
+    def query(self, sql: str, limit: int | None = None):
+        self.charge()
         with _SLOTS:
             return self._wh.query(sql, limit=limit)
 
@@ -109,7 +113,7 @@ def kit(m, budget: int | None = None, wh: Budgeted | None = None) -> BIToolkit:
     shared = m.kit()
     own = BIToolkit(shared.layer, wh or Budgeted(shared.wh, budget or settings(m.folder)["budget"]),
                     row_filters=shared.row_filters, max_rows=shared.max_rows, max_top=shared.max_top)
-    own.folder = shared.folder
+    own.folder, own.engine = shared.folder, shared.engine  # one engine for every number of the model
     return own
 
 

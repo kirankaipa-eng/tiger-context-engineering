@@ -239,18 +239,25 @@ class BIToolkit:
         layer does, and with ontiq as the engine the notes say so (docs/powerbi/ONTIQ_SPEC.md)."""
         gaps = self.engine.unconverted(metrics) if self.engine else []
         if self.engine and not gaps:
+            if charge := getattr(self.wh, "charge", None):  # a run's query budget counts ontiq's queries too
+                charge()
             cols, rows, text, notes = self.engine.query(metrics, by, where, top, order_by, ascending, params,
                                                         self.row_filters, limit)
             if traced:
                 self.last = {"sql": text, "rows": len(rows)}
                 if self.on_query:
                     self.on_query(self.last)
-            return cols, rows, text, notes
+            return cols, rows, text, self._footnoted(notes)
         sql = self.layer.compile(metrics, by, where, top, order_by, ascending, dialect=self.wh.dialect,
                                  row_filters=self.row_filters, **({"params": params} if params else {}))
         cols, rows = self._query(sql, limit) if traced else self.wh.query(sql, limit=limit)
-        notes = [f"computed by the capture's compiler: {k} has no ontiq form ({why})" for k, why in gaps]
-        return cols, rows, sql, notes
+        notes = [f"Computed by the capture's compiler: {k} has no ontiq form ({why})." for k, why in gaps]
+        return cols, rows, sql, self._footnoted(notes)
+
+    def _footnoted(self, notes: list[str]) -> list[str]:
+        """The footnotes of a result: the engine's, then the data's when it is not real rows."""
+        about = str(getattr(self.wh, "about", "") or "")
+        return notes[:1] + (["Synthetic data, not real rows."] if "synthetic" in about.lower() else []) + notes[1:]
 
     def _query(self, sql: str, limit: int) -> tuple[list[str], list[tuple]]:
         import time
@@ -413,14 +420,13 @@ class BIToolkit:
         try:
             params, what_if = self.resolve_params(metrics, params)
             filters, notes = self.resolve(filters)
-            cols, rows, sql, ran = self.measure(metrics, by, filters, top, order_by, ascending, params,
-                                              self.max_rows + 1, traced=True)
-            notes += ran
+            cols, rows, sql, footnotes = self.measure(metrics, by, filters, top, order_by, ascending, params,
+                                                      self.max_rows + 1, traced=True)
         except Exception as exc:  # noqa: BLE001 - a bad column or a warehouse error goes back to the agent
             return f"Error: {exc}"
         shown = rows[:self.max_rows]
         self.last.update(kind="compute", columns=cols, shown=shown, metrics=list(metrics), by=list(by or []),
-                         filters=dict(filters or {}))
+                         filters=dict(filters or {}), footnotes=footnotes)
         self._keep(self.last)
         table = _markdown(cols, [[_fmt(v) if c in metrics else str(v) for c, v in zip(cols, r)] for r in shown])
         out = f"Data: {self.wh.describe()}\n\n{table}"
@@ -430,6 +436,8 @@ class BIToolkit:
             out += "\nFilters: " + "; ".join(notes) + "."
         if what_if:
             out += "\nWhat-if: " + "; ".join(what_if) + "."
+        if footnotes:
+            out += "\nFootnotes (shown under the chart): " + " ".join(footnotes)
         if not rows or all(not v for r in rows for c, v in zip(cols, r) if c in metrics):
             out += "\nNo data matches, so the result is empty or zero. Do not report it as the answer; check filters."
         try:

@@ -183,6 +183,30 @@ under a lock, since the analyst runs steps in parallel. A session that dies is r
 engine gave each number. A refusal by ontiq of a converted metric is returned as the step's refusal, with ontiq's
 code and message, never retried on the layer: ground truth means one engine per number, said.
 
+**One engine per number, everywhere.** Besides the analyst's tools, these all go through `measure`:
+- the page's own `/compute`, which draws and redraws the charts beside an answer;
+- the team space and briefs (`pbi_team`, `pbi_brief`).
+
+So a chart never comes from another engine than the words beside it. A run's query budget (`pbi_watch.Budgeted`)
+counts ontiq's queries as it counts the warehouse's. Row listings (`explore`, rows behind a cell) and column values
+stay on the warehouse: they read rows, not measures.
+
+**Footnotes.** Every result carries `footnotes`: short sentences, made by code (never by the model), about what shaped
+its numbers. The analyst's result text, the `pbi_result` event and `/compute` all carry them. The page lists them
+under the result's chart, always visible. They are, in this order:
+
+1. The engine.
+   - With ontiq: "Computed by ontiq from the converted Power BI model."
+   - When the layer answers instead: "Computed by the capture's compiler: X has no ontiq form (reason)."
+2. The data, when it is not real: "Synthetic data, not real rows", from the warehouse's `.about`.
+3. A what-if value nobody chose: "<parameter> = <value>: assumed, the report sets no default". This applies when a
+   metric declares the parameter, the question does not bind it, and Power BI has no default.
+4. Power BI behaviour ontiq applied (its warnings), in its words. For example, a measure repeated across a grouping
+   its table cannot reach, or periods filled from the calendar.
+5. How periods were read: windows that saw only the periods asked.
+
+The model is told that footnotes are on screen, and to mention one only when it changes what a number means.
+
 **Acceptance (A).** Each criterion is a test in `tests/test_biontiq.py`.
 
 1. The translation of every row of the table above, as unit tests on request JSON.
@@ -201,3 +225,8 @@ code and message, never retried on the layer: ground truth means one engine per 
 3. `Analyst._one` with `ENGINE=ontiq` returns the same text as with the layer for a plain step, apart from the
    engine note. Its record holds the ontiq request.
 4. A step mixing a converted and an unconverted metric is answered by the layer, with the note.
+5. Footnotes:
+   - The engine footnote leads every result through ontiq.
+   - Synthetic data is footnoted.
+   - An assumed what-if default is footnoted, and a bound one is not.
+   - The page's `/compute` answers through `measure`, footnotes included.

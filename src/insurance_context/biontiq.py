@@ -131,6 +131,17 @@ class OntiqEngine:
             req["ontiq"] = o
         return req, notes
 
+    def assumed(self, metrics: list[str], params: dict | None) -> list[str]:
+        """A footnote per what-if value nobody chose: a requested metric declares it, the question does not bind
+        it, and Power BI has no default, so ontiq used the one the converter assumed."""
+        declared = set().union(*(self.declares.get((self.ref(k) or {}).get("metric"), set()) for k in metrics))
+        out = []
+        for p, d in (self.conv.get("parameters") or {}).items():
+            if d.get("default_assumed") and d.get("name", p) in declared and p not in (params or {}):
+                out.append(f"{(self.layer.spec.get('parameters') or {}).get(p, {}).get('label') or p} = "
+                           f"{d.get('default')}: assumed, the report sets no default")
+        return out
+
     def field(self, table: str, column: str) -> str:
         f = self.conv["fields"].get(f"{table}[{column}]")
         if not f:
@@ -181,8 +192,10 @@ class OntiqEngine:
             rows.append(tuple(_number(r[i]) if res["columns"][i].startswith("m")
                               else _period_out(r[i], grains.get(res["columns"][i]), times.get(res["columns"][i]))
                               for i in keep))
-        notes += [f"ontiq: {d['message']}" for d in env.get("diagnostics", []) if d.get("severity") == "warning"]
-        return cols, rows, json.dumps(req), notes
+        foot = ["Computed by ontiq from the converted Power BI model."]
+        foot += [d["message"] for d in env.get("diagnostics", []) if d.get("severity") == "warning"]
+        foot += self.assumed(metrics, params)
+        return cols, rows, json.dumps(req), foot + notes
 
     def send(self, req: dict) -> dict:
         line = json.dumps({"command": "run", "request": req}) + "\n"

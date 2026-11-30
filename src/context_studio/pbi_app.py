@@ -219,15 +219,14 @@ def compute(mid: str, body: dict = Body(...)):
     try:
         params, what_if = kit.resolve_params(metrics, body.get("params"))
         where, notes = kit.resolve(body.get("filters"))
-        sql = m.layer.compile(metrics, body.get("by") or None, where, body.get("top"), body.get("order_by"),
-                              bool(body.get("ascending")), dialect=kit.wh.dialect,
-                              **({"params": params} if params else {}))
-        cols, rows = kit._query(sql, MAX_ROWS + 1)
+        cols, rows, sql, footnotes = kit.measure(metrics, body.get("by") or None, where, body.get("top"),
+                                                 body.get("order_by"), bool(body.get("ascending")), params,
+                                                 MAX_ROWS + 1, traced=True)
     except Exception as exc:  # noqa: BLE001 - the reason goes to the screen
         _bad(exc)
     return {"columns": cols, "rows": [[_cell(v) for v in r] for r in rows[:MAX_ROWS]], "truncated": len(rows) > MAX_ROWS,
-            "metrics": metrics, "notes": notes, "what_if": what_if, "sql": sql, "warehouse": kit.wh.describe(),
-            "ms": kit.last.get("ms")}
+            "metrics": metrics, "notes": notes, "what_if": what_if, "footnotes": footnotes, "sql": sql,
+            "warehouse": kit.wh.describe(), "ms": kit.last.get("ms")}
 
 
 @app.post("/api/pbi/{mid}/explore")
@@ -332,6 +331,7 @@ async def ask(mid: str, body: dict = Body(...)):
                         "metrics": last["metrics"], "by": last["by"], "sql": last.get("sql"), "ms": last.get("ms"),
                         "filters": {k: _cell(v) for k, v in (last.get("filters") or {}).items()},
                         "conditions": last.get("conditions") or [],
+                        "footnotes": last.get("footnotes") or [],
                         **({"explain": last["explain"]} if last.get("explain") else {}),
                         **({"analysis": last["analysis"]} if last.get("analysis") else {}),
                         "warehouse": kit.wh.describe(),

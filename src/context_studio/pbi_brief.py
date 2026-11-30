@@ -69,8 +69,8 @@ def save_prefs(folder: Path, who: str, new: dict) -> dict:
 
 
 def _series(kit, metric: str, period: str, where: dict | None = None) -> dict[str, float]:
-    sql = kit.layer.compile([metric], [period], where=where or None, dialect=kit.wh.dialect, row_filters=kit.row_filters)
-    return {str(r[0]): float(r[1] or 0) for r in kit.wh.query(sql, limit=5000)[1] if r[0] is not None}
+    return {str(r[0]): float(r[1] or 0) for r in kit.measure([metric], [period], where or None, limit=5000)[1]
+            if r[0] is not None}
 
 
 def _last_day(kit, metric: str, period: str, month: str) -> str:
@@ -357,10 +357,8 @@ def pattern(m, metric: str | None = None, as_of: str | None = None, me: str | No
     months = [x for x in pbi_team._months(kit, metric, period) if x <= as_of]
     shown = months[-SHOW:]
     reach = months[-(SHOW + 12):]
-    sql = kit.layer.compile([metric], [*levels, period], where={**scope, period: reach}, dialect=kit.wh.dialect,
-                            row_filters=kit.row_filters)
     cells: dict[tuple[str, str], dict[str, float]] = {}
-    for r in kit.wh.query(sql, limit=200000)[1]:
+    for r in kit.measure([metric], [*levels, period], {**scope, period: reach}, limit=200000)[1]:
         a, c, mo, v = (r[0], r[0], r[1], r[2]) if len(levels) == 1 else r  # one level: each value is its own tile
         cells.setdefault((str(a), str(c)), {})[str(mo)] = float(v or 0)
     total = lambda path: sum(sum(s.get(x, 0.0) for x in shown) for k, s in cells.items() if k[:len(path)] == path)  # noqa: E731

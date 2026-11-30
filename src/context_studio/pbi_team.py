@@ -93,8 +93,7 @@ def _shift(month: str, n: int) -> str:
 
 
 def _months(kit, metric: str, period: str) -> list[str]:
-    sql = kit.layer.compile([metric], [period], dialect=kit.wh.dialect, row_filters=kit.row_filters)
-    return sorted(str(r[0]) for r in kit.wh.query(sql, limit=5000)[1] if r[0] is not None)
+    return sorted(str(r[0]) for r in kit.measure([metric], [period], limit=5000)[1] if r[0] is not None)
 
 
 def skeptic(kit, inv: dict) -> list[dict]:
@@ -157,9 +156,8 @@ def skeptic(kit, inv: dict) -> list[dict]:
     else:
         try:
             a, b = _shift(now, -12), _shift(before, -12)
-            sql = kit.layer.compile([metric], [period], {**path, period: [a, b]}, dialect=kit.wh.dialect,
-                                    row_filters=kit.row_filters)
-            got = {str(x[0]): float(x[1] or 0) for x in kit.wh.query(sql, limit=10)[1]}
+            got = {str(x[0]): float(x[1] or 0) for x in kit.measure([metric], [period], {**path, period: [a, b]},
+                                                                    limit=10)[1]}
             then = got.get(a, 0.0) - got.get(b, 0.0)
             change = last["after"] - last["before"]
             same = then * change > 0 and abs(then) >= 0.5 * abs(change)

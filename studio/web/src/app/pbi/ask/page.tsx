@@ -500,6 +500,14 @@ function Answer({ turn, model, labels, cache, live, step, first, setFocus, setVi
             </div>
           </details>
         )}
+        {ready && (() => {
+          const notes = [...new Set(rs!.flatMap((r) => r.footnotes ?? []))];
+          return notes.length > 0 && (
+            <ol className="mt-2 list-decimal space-y-0.5 pl-4 text-[12px] text-[var(--d-muted)]">
+              {notes.map((n, j) => <li key={j}>{n}</li>)}
+            </ol>
+          );
+        })()}
         {gap && <p className="mt-2 text-[12px] text-[var(--d-muted)]">Export: {gap}.</p>}
         {ready && rs![0].sql && (
           <details className="mt-3 text-[12px] text-[var(--d-muted)]">
@@ -764,7 +772,7 @@ export default function AskPage() {
           }
           // the agent's own total stands in for the same computation, so it need not run twice (not its
           // breakdowns: it may have kept only the top rows it showed)
-          if (r.kind === "compute" && !r.by.length) cache.current.set(key(r.metrics, r.by, r.filters), { columns: r.columns, rows: r.rows, sql: r.sql ?? "", ms: r.ms, warehouse: r.warehouse ?? "", truncated: false, notes: [] });
+          if (r.kind === "compute" && !r.by.length) cache.current.set(key(r.metrics, r.by, r.filters), { columns: r.columns, rows: r.rows, sql: r.sql ?? "", ms: r.ms, warehouse: r.warehouse ?? "", truncated: false, notes: [], footnotes: d.footnotes ?? [] });
         } else if (e.type === "error") update(id, () => ({ error: e.data.message }));
         else if (e.type === "result") { chat = e.data.type === "chat"; answer = answer || e.data.answer || ""; update(id, (t) => ({ answer: t.answer || e.data.answer || "" })); }
       }, ctrl.signal);

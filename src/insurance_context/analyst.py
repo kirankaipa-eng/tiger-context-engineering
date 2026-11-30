@@ -61,6 +61,8 @@ How to work:
 - A result marked empty has no number under its scope: say so, never report it as zero, and say what the result says
   empties it (a part of the owner's scope, or the measure itself), in the owner's words.
 - Only the owner's scope is applied for you, and each result says it. Never add a filter on a scope column.
+- A result's footnotes are on screen under its chart. Mention one only when it changes what a number means (a what-if
+  value assumed, synthetic data, a value repeated across a grouping), in a few plain words.
 
 How to answer: one to three sentences for a business reader. Lead with the measure asked about, name the period
 (September 2026), give at most three numbers, and say what stands out. The chart and the table are on screen beside
@@ -245,30 +247,30 @@ class Analyst:
             params, what_if = self.kit.resolve_params(metrics, step.get("params"))
             where, notes = self.kit.resolve({**given, **scope})
             began = time.monotonic()
-            cols, rows, sql, ran = self.kit.measure(metrics, by, where, step.get("top"), step.get("order_by"),
-                                                    bool(step.get("ascending")), params, ROWS + 1)
-            notes = [*notes, *ran]
+            cols, rows, sql, footnotes = self.kit.measure(metrics, by, where, step.get("top"), step.get("order_by"),
+                                                          bool(step.get("ascending")), params, ROWS + 1)
         except Exception as exc:  # noqa: BLE001 - what the model gets back to fix
             return f"refused: {exc}", None
         ms = int((time.monotonic() - began) * 1000)
         record = {"kind": "compute", "columns": cols, "shown": rows[:ROWS], "metrics": metrics, "by": by, "filters": where,
-                  "sql": sql, "ms": ms}
+                  "sql": sql, "ms": ms, "footnotes": footnotes}
         empty = not rows or all(v in (None, 0) for r in rows for c, v in zip(cols, r) if c in metrics)
         names = ", ".join(self.layer.metrics[k].get("label", k) for k in metrics)
         head = (f"{'empty' if empty else 'ok'} · {names}" + (f" by {', '.join(by)}" if by else "")
                 + f" · filters: {'; '.join(f'{c} = {v}' for c, v in where.items() if c not in scope) or 'none'}"
                 + (f" · owner's scope: {'; '.join(f'{c} = {v}' for c, v in scope.items())}" if scope else "")
                 + "".join(f" · {n}" for n in [*notes, *what_if]))
+        foot = f"\nfootnotes (on screen under the chart): {' '.join(footnotes)}" if footnotes else ""
         if empty:
             try:
                 why = self._why_empty(metrics, by, given, scope, step)
             except Exception as exc:  # noqa: BLE001 - a diagnosis that fails never costs the answer
                 print(f"[analyst] why empty: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
                 why = ""
-            return head + why, record
+            return head + why + foot, record
         table = bi._markdown(cols, [[bi._fmt(v) if c in metrics else str(v) for c, v in zip(cols, r)] for r in rows[:ROWS]])
         more = f"\n(more than {ROWS} rows; the first {ROWS} shown)" if len(rows) > ROWS else ""
-        return f"{head}\n{table}{more}", record
+        return f"{head}\n{table}{more}{foot}", record
 
     def _why_empty(self, metrics, by, given, scope, step) -> str:
         """Which part of the owner's scope leaves a result with no number: the step again without each one, together."""

@@ -25,6 +25,8 @@ export type PbiTable = { name: string; warehouse: string | null; from?: string; 
 export type Join = { from: string; to: string; many_to_one?: boolean; one_to_one?: boolean; inactive?: boolean };
 export type Result = {
   columns: string[]; rows: unknown[][]; truncated: boolean; notes: string[]; what_if?: string[]; sql: string;
+  /** what shaped the numbers (engine, data, assumed what-if values, Power BI behaviour), made by the server */
+  footnotes?: string[];
   warehouse: string; ms?: number; metrics?: string[]; aggregates?: string[];
 };
 export type RowsBehind = Result & {
