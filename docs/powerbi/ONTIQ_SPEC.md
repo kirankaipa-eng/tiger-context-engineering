@@ -230,3 +230,19 @@ The model is told that footnotes are on screen, and to mention one only when it 
    - Synthetic data is footnoted.
    - An assumed what-if default is footnoted, and a bound one is not.
    - The page's `/compute` answers through `measure`, footnotes included.
+
+## Proof against Power BI (planned; needs access)
+
+Everything above proves ontiq against the capture's compiler on synthetic rows: the same logic, not yet Power BI's
+own numbers. The proof against Power BI needs Power BI to answer the same questions on the same data. That means
+the published model, through the `executeQueries` REST API or the XMLA endpoint (or, by hand, a DAX script run in
+Power BI Desktop with its results exported to CSV), and ontiq on the Databricks tables that model imports, at the
+same refresh.
+
+The check will be:
+- every converted measure, alone and by each sampled column, as a DAX `EVALUATE SUMMARIZECOLUMNS(...)`;
+- compared cell for cell with ontiq (relative 1e-9);
+- reported like `biossie --check`: match, mismatch, refused by one side.
+
+Each difference is either fixed or added to "Known differences" with its footnote. Until then, every answer says
+which engine computed it.
