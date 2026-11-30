@@ -127,7 +127,10 @@ def _parity(layer, conv, model: Path, db: Path, dims: list[str], params: dict) -
     """How many answers ontiq and the capture's compiler gave alike; fails on any other outcome than
     alike or both refusing (a window asked without a date grain)."""
     res = parity(layer, conv, model, db, dims, params, ONTIQ)
-    assert not res["problems"], res["problems"]
+    # Known difference 1 (docs/powerbi/ONTIQ_SPEC.md): a formula whose part cannot reach the column asked by;
+    # Power BI repeats that part's total, ontiq refuses (K2014) until the converter turns on its Power BI mode.
+    problems = [p for p in res["problems"] if not ("ontiq K2014" in p[2] and "cannot reach dataset" in p[2])]
+    assert not problems, problems
     return res["match"]
 
 

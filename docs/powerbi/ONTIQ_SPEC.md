@@ -65,6 +65,8 @@ outcome other than a match or both refusing.
 | previous period, DATEADD, SAMEPERIODLASTYEAR | `ONTIQ window {type: offset, periods, unit, calculation: value}` |
 | year, quarter or month to date | `ONTIQ window {type: cumulative, reset}` |
 | ALL / REMOVEFILTERS (no date level) | `ONTIQ lod {type: exclude, dimensions}`; removing a whole table expands to the fields it reaches |
+| ALLSELECTED (no date level) | the same exclude level of detail. `conversion.yaml` `removals` records which of the two each metric is (`keep: none` or `filters`), since ontiq tells them apart by the channel a question's filter comes through (below) |
+| a removal and a filter on another table | `ONTIQ lod {type: exclude, dimensions, base}` over a hidden filter metric `<key>_filtered` |
 | formula over metrics | `ONTIQ compose {expr, fill: 0}` (BLANK + x = x, as DAX) |
 | `{$p}` what-if value | `PARAM('p')` with `params` on the metric; numbers take `min`/`max`, a text slicer takes `type: string` and `allowed` |
 | formula with no metric | inlined into the formulas that read it |
@@ -130,6 +132,10 @@ Both differences are on ontiq's side of the comparison and are reported, not con
 - **A cumulative window in the undated bucket.** Facts with a NULL or orphan date land in a NULL month. There
   ontiq's cumulative gives that bucket's own sum, where DAX gives BLANK. ontiq's offsets give NULL there, as DAX
   does. `test_on_synthetic_rows_ontiq_answers_what_the_layer_computes` pins this, so it fails when ontiq changes.
+- **A (blank) row under a filter on its own table.** Example: sales whose store is unknown, grouped by store
+  name, with a filter on store type, for a measure that removes the store-type filter (ALL). The layer keeps a
+  (blank) store row. Power BI does not, because the filter on `Store[Type]` removes Store's blank row (its type is
+  blank), and ontiq does not either. This one is on the layer's side; the test pins it.
 - **A window cell for a period in which its group has no rows.** Example: year-to-date by store type and month,
   where one type had sales in January and February but none in March. Power BI takes the periods from the calendar,
   so it shows the running total in March. ontiq takes them from the group's own rows, so it leaves March out.
@@ -170,7 +176,8 @@ under a lock, since the analyst runs steps in parallel. A session that dies is r
 |---|---|
 | metric key | `{metric, alias: key}` from `conversion.yaml`. A rank is `{metric, variation, alias}`; a display measure asks the metric it shows. |
 | `by` `T[C]` / `T[C]:grain` | dimension `{field, grain?, alias}` |
-| `where` on a column | a conjunct of `ontiq.context_filter`: `field = v`, `field IN (…)`, `field IS NULL`. It applies to each part of the query that reaches the field (Power BI: a filter leaves an unrelated table alone). |
+| `where` on a column | a conjunct of `ontiq.context_filter`: `field = v`, `field IN (…)`, `field IS NULL`. It applies to each part of the query that reaches the field (Power BI: a filter leaves an unrelated table alone). An exclude level of detail keeps such a filter, as ALLSELECTED does. |
+| `where` on a column that a requested metric removes as ALL does | ontiq's row `filter`, which an exclude level of detail ignores, as DAX drops it. It must read one dataset. If another requested metric removes the same column as ALLSELECTED does, the query is refused, with a request to ask them in separate steps. |
 | `where` on `T[C]:grain` | `ontiq.time_range` from the first period's start to the last period's end, so windows read the periods before it. When the periods are not contiguous and the dimension is grouped, `ontiq.result_filter` also keeps only the asked periods. When they are not contiguous and it is not grouped, the query is a context condition per period (windows then see only those periods; the result says so). |
 | a window metric under one period of `T[C]:grain`, not grouped by it | that period is added as a dimension (alias `t0`) and its column dropped from the result: the answer for that period, as Power BI gives it in a cell filtered to it |
 | a window metric under several periods that are not one run, not grouped | refused by ontiq (K2021), the message saying to group by that period column: adding up per-period windows is right only for some measures |
@@ -199,8 +206,10 @@ under the result's chart, always visible. They are, in this order:
    - With ontiq: "Computed by ontiq from the converted Power BI model."
    - When the layer answers instead: "Computed by the capture's compiler: X has no ontiq form (reason)."
 2. The data, when it is not real: "Synthetic data, not real rows", from the warehouse's `.about`.
-3. A what-if value nobody chose: "<parameter> = <value>: assumed, the report sets no default". This applies when a
-   metric declares the parameter, the question does not bind it, and Power BI has no default.
+3. (Not a footnote: a refusal.) A what-if value nobody chose is never assumed. When a metric reads a parameter
+   Power BI has no default for and the question does not bind it, the query is refused, naming the parameter and
+   its choices, as the layer refuses it. The model's default is the converter's placeholder, which exists only so
+   ontiq loads.
 4. Power BI behaviour ontiq applied (its warnings), in its words. For example, a measure repeated across a grouping
    its table cannot reach, or periods filled from the calendar.
 5. How periods were read: windows that saw only the periods asked.
@@ -228,7 +237,7 @@ The model is told that footnotes are on screen, and to mention one only when it 
 5. Footnotes:
    - The engine footnote leads every result through ontiq.
    - Synthetic data is footnoted.
-   - An assumed what-if default is footnoted, and a bound one is not.
+   - A parameter with no Power BI default, unbound, is refused; bound, it answers.
    - The page's `/compute` answers through `measure`, footnotes included.
 
 ## Proof against Power BI (planned; needs access)

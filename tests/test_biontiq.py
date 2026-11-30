@@ -27,6 +27,13 @@ def _spec():
     spec = copy.deepcopy(SPEC)  # DuckDB reserves the catalog name main
     for t in spec["tables"].values():
         t["table"] = t["table"].replace("main.", "pilot.", 1)
+    leaf = {"status": "captured", "table": "Sales", "agg": "sum", "expr": "{Sales[Amount]}"}
+    spec["metrics"] |= {  # removals: ALL drops the question's filter on the column, ALLSELECTED keeps it
+        "all_types": leaf | {"label": "All Types", "context": [{"remove": "Store[Type]", "keep": "none"}]},
+        "selected_types": leaf | {"label": "Selected Types", "context": [{"remove": "Store[Type]", "keep": "filters"}]},
+        "external_any_store": leaf | {"label": "External Any Store", "filter": ["({Store[Type]} = 'External')"],
+                                      "context": [{"remove": "Store[Store Name]", "keep": "none"}]},
+    }
     return spec
 
 
@@ -87,6 +94,19 @@ def test_order_top_and_only_the_parameters_a_metric_declares(engine):
     assert req["ontiq"] == {"order_by": [{"key": "m1", "desc": False}], "limit": 3, "params": {"discount": 20}}
     req, _ = engine.request(["net_sales"], params={"discount": 20})
     assert "ontiq" not in req  # net_sales declares none: ontiq refuses an unused binding (K2026)
+
+
+def test_a_filter_on_a_removed_column_goes_where_ontiq_drops_or_keeps_it(engine):
+    w = {"Store[Type]": "External"}
+    req, _ = engine.request(["all_types"], ["Store[Type]"], w)
+    assert req["filter"] == "store.type = 'External'" and "ontiq" not in req  # ALL: the row filter, ignored there
+    req, _ = engine.request(["selected_types"], ["Store[Type]"], w)
+    assert "filter" not in req and req["ontiq"]["context_filter"] == "store.type = 'External'"  # ALLSELECTED
+    req, _ = engine.request(["external_any_store"], [], {"Store[Store Name]": "North"})
+    assert req["filter"] == "store.store_name = 'North'"  # removed through a level of detail over a filter metric
+    with pytest.raises(LayerError, match="separate steps"):
+        engine.request(["all_types", "selected_types"], [], w)
+    assert engine.conv["removals"]["selected_types"] == {"keep": "filters", "dimensions": ["store.type"]}
 
 
 def test_what_ontiq_has_no_form_for_is_named_with_the_reason(engine):
@@ -220,18 +240,16 @@ def test_the_analyst_answers_alike_on_the_demo_model(tmp_path):
 
 
 @needs_ontiq
-def test_a_what_if_value_nobody_chose_is_footnoted(shop):
+def test_a_what_if_value_nobody_chose_is_refused_not_assumed(shop):
     folder, layer = shop
     wh = Warehouse("local", str(folder / "pilot.duckdb"))
     kit = BIToolkit(layer, wh)
     kit.engine = OntiqEngine(folder, layer, wh, ONTIQ)
     kit.engine.conv["parameters"]["discount"]["default_assumed"] = True  # as for a slicer with no default
-    *_, foot = kit.measure(["discounted"])
-    assert "Discount = 10: assumed, the report sets no default" in foot
-    *_, foot = kit.measure(["discounted"], params={"discount": 20})
-    assert not any("assumed" in f for f in foot)
-    *_, foot = kit.measure(["net_sales"])
-    assert not any("assumed" in f for f in foot)  # net_sales declares no parameter
+    with pytest.raises(LayerError, match=r"Discount, which the report gives no default: pass params=\{'discount'"):
+        kit.measure(["discounted"])
+    assert kit.measure(["discounted"], params={"discount": 20})[1]
+    assert kit.measure(["net_sales"])[1]  # net_sales reads no parameter
 
 
 @needs_ontiq
@@ -246,3 +264,27 @@ def test_the_pages_compute_answers_through_the_engine(shop, monkeypatch):
     out = pbi_app.compute("shop", {"metrics": ["net_sales"], "by": ["Store[Type]"]})
     assert out["sql"].startswith("{") and out["footnotes"][0] == ENGINE
     assert out["columns"] == ["Store[Type]", "net_sales"]
+
+
+@needs_ontiq
+def test_removals_answer_alike_under_filters_on_the_removed_column(shop):
+    folder, layer = shop
+    wh = Warehouse("local", str(folder / "pilot.duckdb"))
+    base, kit = BIToolkit(layer, wh), BIToolkit(layer, wh)
+    kit.engine = OntiqEngine(folder, layer, wh, ONTIQ)
+    names = [r[0] for r in wh.query('SELECT DISTINCT "store name" FROM shop.store ORDER BY 1')[1]][:2]
+    alike = 0
+    for metrics in (["all_types"], ["selected_types"], ["external_any_store"], ["all_types", "net_sales"]):
+        for by in ([], ["Store[Type]"], ["Store[Store Name]"]):
+            for where in ({}, {"Store[Type]": "External"}, {"Store[Store Name]": names}):
+                want = base.measure(metrics, by, where, limit=1000)
+                got = kit.measure(metrics, by, where, limit=1000)
+                bad, _ = _differ(_cells(*got[:2], metrics), _cells(*want[:2], metrics))
+                if by == ["Store[Store Name]"] and "Store[Type]" in where and "all_types" in metrics:
+                    # The layer keeps a (blank) store row for sales whose store is unknown. A filter on Store[Type]
+                    # also removes Store's blank row in Power BI (its type is blank), so there is no such row, as
+                    # ontiq gives; every other cell is equal.
+                    bad = [k for k in bad if k[0] != ("None",)]
+                assert not bad, (metrics, by, where, bad[:3])
+                alike += 1
+    assert alike == 36

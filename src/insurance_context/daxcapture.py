@@ -49,8 +49,16 @@ cell): a VAR of the measure and a plain aggregation are computed once, around th
 measure written inside the condition is computed again for each row tested (context transition), so it
 is captured only when those rows do not reach what it reads (or it removes them with ALL); else refused.
 
+TREATAS({v, ...}, T[C]) in CALCULATE is the filter it means, T[C] = v or T[C] IN (v, ...), with the
+values any filter compares with (constants, a what-if parameter, a value computed in the question's cell):
+the year-slicer growth measures (CAGR, YoY over TREATAS({_maxYear}, Calendar[Year])) are captured so.
+TREATAS of a table (a list of another table's keys) is not captured yet.
+
 ALL / REMOVEFILTERS / ALLSELECTED / ALLEXCEPT are captured as CALCULATE filter modifiers; IF and
-SWITCH as CASE over comparisons of metrics, ISBLANK as {?key} IS NULL (the raw value); a measure
+SWITCH as CASE over comparisons of metrics, ISBLANK as {?key} IS NULL (the raw value); ISBLANK of an
+expression by DAX's rules for BLANK in arithmetic (BLANK + BLANK and BLANK - BLANK are BLANK, BLANK - 5
+is -5; BLANK * x and BLANK / x are BLANK; DIVIDE(a, b, alt) is alt when b is 0 or BLANK; IF and SWITCH
+are the branch they take; a measure under CALCULATE filters reads its narrowed copy raw); a measure
 written with its table ('% Return Rate'[% Return Rate Value]) is a measure reference. A text measure
 is `presentation` and names the number it shows (`value`), captured as `<key>_value` when that is an
 expression; for ABS(x) next to a branch on the sign of x (arrows), the value is x.
@@ -659,6 +667,8 @@ def _value(ctx: _Ctx, node, owner: str) -> str:
             a, b = _value(ctx, args[0], owner), _value(ctx, args[1], owner)
             q = f"({a} / nullif({b}, 0))"
             return f"coalesce({q}, {_value(ctx, args[2], owner)})" if len(args) > 2 and args[2] is not None else q
+        if fn == "POWER" and len(args) == 2 and None not in args:
+            return f"power({_value(ctx, args[0], owner)}, {_value(ctx, args[1], owner)})"
         if fn in ("ROUND", "ROUNDDOWN", "ROUNDUP", "INT", "TRUNC", "ABS"):
             x = _value(ctx, args[0], owner)
             digits = _value(ctx, args[1], owner) if len(args) > 1 and args[1] is not None else "0"
@@ -752,15 +762,68 @@ def _test(ctx: _Ctx, node, owner: str) -> str:
             raise Unsupported("conditional", "IN with something other than a list of values")
         return f"({_number(ctx, node[2], owner)} IN ({', '.join(_number(ctx, x, owner) for x in node[3][1])}))"
     if kind == "call" and node[1] == "ISBLANK" and node[2] and node[2][0] is not None:
-        inner = re.fullmatch(r"\{([a-z0-9_]+)\}", _value(ctx, node[2][0], owner))
-        if not inner:
-            raise Unsupported("conditional", "ISBLANK of an expression; ISBLANK of a measure is captured")
-        return "({?" + inner.group(1) + "} IS NULL)"
+        return _blank(ctx, node[2][0], owner)
     if kind == "call" and node[1] == "SELECTEDVALUE":  # a 1/0 slicer as the test itself: true unless 0 or none
         return f"(coalesce({_value(ctx, node, owner)}, 0) <> 0)"
     if kind == "call" and node[1] in _CONTEXT:
         raise _why(node[1])
     raise Unsupported("conditional", f"branches on something other than a comparison ({kind})")
+
+
+def _blank(ctx: _Ctx, node, owner: str) -> str:
+    """ISBLANK(x) as SQL, by DAX's own rules for BLANK in arithmetic: BLANK + BLANK and BLANK - BLANK are BLANK,
+    but BLANK - 5 is -5; BLANK * x is BLANK; BLANK / x is BLANK, x / BLANK is infinite. A measure, a what-if
+    parameter or any captured part is blank when its raw value is NULL. An allow-list: anything else is refused."""
+    node = _measure_ref(ctx, node)
+    kind = node[0]
+    if kind == "blank":
+        return "TRUE"
+    if kind in ("num", "str", "bool"):
+        return "FALSE"
+    if kind == "neg":
+        return _blank(ctx, node[1], owner)
+    if kind == "bin" and node[1] in ("+", "-", "*", "/"):
+        a, b = _blank(ctx, node[2], owner), _blank(ctx, node[3], owner)
+        return a if node[1] == "/" else f"({a} {'AND' if node[1] in ('+', '-') else 'OR'} {b})"
+    if kind == "call" and node[1] in ("IF", "SWITCH") and node[2]:
+        return _blank(ctx, _as_if(node), owner) if node[1] == "SWITCH" else \
+            f"(CASE WHEN {_test(ctx, node[2][0], owner)} THEN {_blank(ctx, node[2][1], owner)} ELSE " \
+            f"{_blank(ctx, node[2][2] if len(node[2]) > 2 and node[2][2] is not None else ('blank',), owner)} END)"
+    if kind not in ("ref", "call"):
+        raise Unsupported("conditional", f"ISBLANK of {kind}, which is not captured")
+    if kind == "call" and node[1] == "CALCULATE" and node[2] and node[2][0] is not None:
+        inner = _measure_ref(ctx, node[2][0])
+        if inner[0] == "ref":  # a measure under filters: the raw value of its narrowed copy, as ISBLANK([m]) reads
+            got = re.fullmatch(r"\{\?([a-z0-9_]+)\}", _calculate(ctx, inner, [a for a in node[2][1:] if a is not None],
+                                                               owner, raw=True))
+            if got:
+                return f"({{?{got.group(1)}}} IS NULL)"
+    if kind == "call" and node[1] == "DIVIDE" and len(node[2]) >= 2 and None not in node[2][:2]:
+        # DIVIDE(a, b, alt): alt (BLANK if none) when b is 0 or BLANK, else a / b; {b} reads BLANK as 0
+        a, b = node[2][0], node[2][1]
+        alt = node[2][2] if len(node[2]) > 2 and node[2][2] is not None else ("blank",)
+        return f"(CASE WHEN ({_value(ctx, b, owner)} = 0) THEN {_blank(ctx, alt, owner)} ELSE {_blank(ctx, a, owner)} END)"
+    if kind == "call" and node[1] in ("IFERROR", "COALESCE"):
+        raise Unsupported("conditional", f"ISBLANK of {node[1]}, which is not captured")
+    one = re.fullmatch(r"\{([a-z0-9_]+)\}|\{\$([a-z0-9_]+)\}", _value(ctx, node, owner))
+    if not one:
+        raise Unsupported("conditional", f"ISBLANK of {node[1] if kind == 'call' else 'it'}, which is not captured")
+    return f"({{?{one.group(1)}}} IS NULL)" if one.group(1) else f"({{${one.group(2)}}} IS NULL)"
+
+
+def _as_if(node):
+    """SWITCH as the IFs it means: SWITCH(TRUE(), c1, r1, ..., else) and SWITCH(x, v1, r1, ..., else)."""
+    args = node[2]
+    if len(args) < 3 or args[0] is None:
+        raise Unsupported("syntax", "SWITCH needs a value and at least one case")
+    pairs, rest = args[1:], None
+    if len(pairs) % 2:
+        pairs, rest = pairs[:-1], pairs[-1]
+    out = rest if rest is not None else ("blank",)
+    for v, r in reversed(list(zip(pairs[0::2], pairs[1::2]))):
+        test = v if args[0] == ("bool", True) else ("bin", "=", args[0], v)
+        out = ("call", "IF", [test, r, out])
+    return out
 
 
 def _scope_test(ctx: _Ctx, node) -> tuple[str, bool | dict, bool] | None:
@@ -1036,7 +1099,7 @@ def _toward_zero(x: str, digits: str) -> str:
     return f"(sign({x}) * floor(abs({x}) * power(10, {digits})) / power(10, {digits}))"
 
 
-def _calculate(ctx: _Ctx, expr, args: list, owner: str) -> str:
+def _calculate(ctx: _Ctx, expr, args: list, owner: str, raw: bool = False) -> str:
     """CALCULATE(expr, filters...): row conditions, filter modifiers (ALL...), a latest period
     (T[C] = MAX(T[C]) + n) and at most one period (time intelligence)."""
     filters, periods, context, latest = [], [], [], []
@@ -1065,7 +1128,10 @@ def _calculate(ctx: _Ctx, expr, args: list, owner: str) -> str:
         raise Unsupported("period", "applies two period functions in one CALCULATE; capture each as its own measure")
     if len(latest) > 1:
         raise Unsupported("context", "filters on two latest periods (= MAX(...)) in one CALCULATE")
-    return _with_filters(ctx, _value(ctx, expr, owner), filters, owner, periods[0] if periods else None, context,
+    value = _value(ctx, expr, owner)  # raw: a measure's value read raw ({?key}), BLANK kept, as ISBLANK needs
+    if raw:
+        value = re.sub(r"^\{([a-z0-9_]+)\}$", r"{?\1}", value)
+    return _with_filters(ctx, value, filters, owner, periods[0] if periods else None, context,
                          latest[0] if latest else None)
 
 
@@ -1438,12 +1504,28 @@ def _condition(ctx: _Ctx, node, owner: str | None = None) -> str | None:
     """A CALCULATE filter argument as a row condition."""
     if node[0] == "call" and node[1] == "KEEPFILTERS":
         return _condition(ctx, node[2][0], owner)
+    if node[0] == "call" and node[1] == "TREATAS":
+        return _condition(ctx, _treatas(ctx, node), owner)
     if node[0] == "call" and node[1] == "FILTER":
         table, filters = _table_arg(ctx, node, owner)
         return " AND ".join(f"({f})" for f in filters)
     if node[0] == "call" and node[1] not in ("NOT", "AND", "OR", "ISBLANK"):
         raise _why(node[1])
     return _filtered(ctx, owner, _row_cols(ctx, node), node)
+
+
+def _treatas(ctx: _Ctx, node):
+    """TREATAS({v, ...}, T[C]) as the condition it is: T[C] = v, or T[C] IN (v, ...). The values are what any
+    filter compares with: constants, a what-if parameter, a value computed in the question's cell."""
+    args = [a for a in node[2] if a is not None]
+    if len(args) != 2 or args[1][0] != "col":
+        raise Unsupported("function", "TREATAS onto more than one column, or onto something other than a column")
+    values, target = args
+    if values[0] != "set":
+        raise Unsupported("function", "TREATAS of a table (a list of another table's keys), which is not captured "
+                                      "yet; TREATAS of a list of values ({v, ...}) is")
+    items = values[1]  # the parser refuses rows of several values ({(1, 2)}) as syntax
+    return ("bin", "=", target, items[0]) if len(items) == 1 else ("bin", "IN", target, ("set", items))
 
 
 def _filtered(ctx: _Ctx, owner: str | None, rows: list | None, node) -> str:

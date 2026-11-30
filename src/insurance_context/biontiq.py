@@ -38,7 +38,8 @@ class OntiqEngine:
         self.layer, self.conv = layer, yaml.safe_load(conv.read_text(encoding="utf-8"))
         model = out / self.conv["ossie"]
         doc = yaml.safe_load(model.read_text(encoding="utf-8"))
-        self.declares, self.windowed = _declared_params(doc), _windowed(doc)
+        self.declares, self.windowed, self.reach = _declared_params(doc), _windowed(doc), _reach(doc)
+        self.removals = self.conv.get("removals") or {}  # metric -> {keep: none | filters, dimensions}
         self.cmd = [binary or os.environ.get("ONTIQ_BIN") or "ontiq", "serve", "--stdio", "--model", str(model), *_data_args(warehouse)]
         self._proc: subprocess.Popen | None = None
         self._lock = threading.Lock()
@@ -80,7 +81,13 @@ class OntiqEngine:
         for i, d in enumerate(by):
             t, c, g = parse_ref(d)
             req["dimensions"].append({"field": self.field(t, c)} | ({"grain": g} if g else {}) | {"alias": f"d{i}"})
-        context, result, time_range = [], [], None
+        context, result, rows, time_range = [], [], [], None
+        # A filter on a field a requested metric removes as ALL does goes to ontiq's row filter, which an exclude
+        # level of detail ignores (as DAX drops it); every other goes to the context filter, which it keeps
+        # (ALLSELECTED). A field removed both ways by the metrics asked together cannot be both.
+        reached = set().union(*(self.reach.get(r["metric"], {r["metric"]}) for r in req["metrics"]))
+        removed = {k: {f for n in reached for f in (self.removals.get(n) or {}).get("dimensions", [])
+                       if self.removals[n]["keep"] == k} for k in ("none", "filters")}
         if not any(parse_ref(d)[2] for d in by) and any(r["metric"] in self.windowed for r in req["metrics"]):
             one = [d for d, v in where.items() if parse_ref(d)[2] and not isinstance(v, (list, tuple, set))
                    or parse_ref(d)[2] and len(v) == 1]
@@ -90,9 +97,15 @@ class OntiqEngine:
         for d, v in where.items():
             t, c, g = parse_ref(d)
             f = self.field(t, c)
+            if f in removed["none"] and f in removed["filters"]:
+                raise LayerError(f"the measures asked together treat a filter on {d} differently (one drops it, as "
+                                 "ALL does; one keeps it, as ALLSELECTED does): ask them in separate steps")
             if not g:
-                context.append(_condition(f, v, self._type(t, c)))
+                (rows if f in removed["none"] else context).append(_condition(f, v, self._type(t, c)))
                 continue
+            if f in removed["none"]:
+                raise LayerError(f"a measure asked removes the filter on {parse_ref(d)[0]}[{parse_ref(d)[1]}]; "
+                                 f"filter on its periods in a step of their own")
             spans = sorted(_period(p, g) for p in (v if isinstance(v, (list, tuple, set)) else [v]))
             joined = all(a[1] == b[0] for a, b in pairwise(spans))
             grouped = d in by
@@ -107,6 +120,11 @@ class OntiqEngine:
                     notes.append(f"{d} is not one run of periods, so windows see only the periods asked")
         for cond in (row_filters or {}).values():  # row-level security, on every part that reaches it
             context.append("(" + _COL.sub(lambda m: self.field(_table(m.group(1)), m.group(2)), cond) + ")")
+        if rows:
+            if len({x.split(".")[0] for x in re.findall(r"\b([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\b", " ".join(rows))}) > 1:
+                raise LayerError("filters on columns of several tables that a measure asked removes as ALL does: "
+                                 "ask with one of them at a time")
+            req["filter"] = " AND ".join(rows)
         o: dict = {}
         if context:
             o["context_filter"] = " AND ".join(context)
@@ -131,16 +149,17 @@ class OntiqEngine:
             req["ontiq"] = o
         return req, notes
 
-    def assumed(self, metrics: list[str], params: dict | None) -> list[str]:
-        """A footnote per what-if value nobody chose: a requested metric declares it, the question does not bind
-        it, and Power BI has no default, so ontiq used the one the converter assumed."""
+    def unbound(self, metrics: list[str], params: dict | None) -> None:
+        """Refuses a what-if value nobody chose: a requested metric reads a parameter Power BI has no default for,
+        and the question does not bind it (the model's default is only the converter's placeholder). The layer
+        refuses the same question."""
         declared = set().union(*(self.declares.get((self.ref(k) or {}).get("metric"), set()) for k in metrics))
-        out = []
         for p, d in (self.conv.get("parameters") or {}).items():
             if d.get("default_assumed") and d.get("name", p) in declared and p not in (params or {}):
-                out.append(f"{(self.layer.spec.get('parameters') or {}).get(p, {}).get('label') or p} = "
-                           f"{d.get('default')}: assumed, the report sets no default")
-        return out
+                label = (self.layer.spec.get("parameters") or {}).get(p, {}).get("label") or p
+                choices = f" (one of {', '.join(map(str, d['allowed']))})" if d.get("allowed") else ""
+                raise LayerError(f"the measure reads {label}, which the report gives no default: pass "
+                                 f"params={{'{p}': <a value{choices}>}}")
 
     def field(self, table: str, column: str) -> str:
         f = self.conv["fields"].get(f"{table}[{column}]")
@@ -169,6 +188,7 @@ class OntiqEngine:
         """Columns, rows (at most `limit`), the request as text, and notes. Raises LayerError with
         ontiq's code and message when it refuses."""
         by = list(by or [])
+        self.unbound(metrics, params)
         req, notes = self.request(metrics, by, where, top, order_by, ascending, params, row_filters)
         env = self.send(req)
         if not env.get("ok"):
@@ -194,7 +214,6 @@ class OntiqEngine:
                               for i in keep))
         foot = ["Computed by ontiq from the converted Power BI model."]
         foot += [d["message"] for d in env.get("diagnostics", []) if d.get("severity") == "warning"]
-        foot += self.assumed(metrics, params)
         return cols, rows, json.dumps(req), foot + notes
 
     def send(self, req: dict) -> dict:
@@ -247,49 +266,50 @@ def _data_args(wh) -> list[str]:
     return ["--db", str(wh.target)]
 
 
-def _declared_params(doc: dict) -> dict[str, set[str]]:
-    """Per ontiq metric name, the parameters it declares itself or through its compose members and filter base."""
+def _reach(doc: dict) -> dict[str, set[str]]:
+    """Per ontiq metric, itself and every metric it reads: compose members, a filter's base, a level of detail's
+    base, and so on."""
     metrics = {m["name"]: m for m in doc.get("metrics", [])}
     for d in doc.get("datasets", []):
         metrics |= {f"{d['name']}.{m['name']}": m for m in d.get("metrics", [])}
 
-    def data(m):
-        return next((e["data"] for e in m.get("nonportable_extensions", []) if e.get("vendor_name") == "ONTIQ"), {})
+    def reads(name: str) -> list[str]:
+        d = next((e["data"] for e in metrics[name].get("nonportable_extensions", []) if e.get("vendor_name") == "ONTIQ"),
+                 {})
+        out = re.findall(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)?", d["compose"]["expr"]) if "compose" in d else []
+        return out + [d[k]["base"] for k in ("filter", "lod") if isinstance(d.get(k), dict) and d[k].get("base")]
 
-    memo: dict[str, set[str]] = {}
+    out: dict[str, set[str]] = {}
+    for n in metrics:
+        seen, todo = set(), [n]
+        while todo:
+            x = todo.pop()
+            if x in seen or x not in metrics:
+                continue
+            seen.add(x)
+            todo += reads(x)
+        out[n] = seen
+    return out
 
-    def walk(name: str, seen: frozenset) -> set[str]:
-        if name in memo or name in seen or name not in metrics:
-            return memo.get(name, set())
-        d = data(metrics[name])
-        out = {p["name"] for p in d.get("params", [])}
-        if "compose" in d:
-            for ref in re.findall(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)?", d["compose"]["expr"]):
-                out |= walk(ref, seen | {name})
-        if "filter" in d:
-            out |= walk(d["filter"]["base"], seen | {name})
-        memo[name] = out
-        return out
-    return {n: walk(n, frozenset()) for n in metrics}
+
+def _payloads(doc: dict) -> dict[str, dict]:
+    metrics = {m["name"]: m for m in doc.get("metrics", [])}
+    for d in doc.get("datasets", []):
+        metrics |= {f"{d['name']}.{m['name']}": m for m in d.get("metrics", [])}
+    return {n: next((e["data"] for e in m.get("nonportable_extensions", []) if e.get("vendor_name") == "ONTIQ"), {})
+            for n, m in metrics.items()}
+
+
+def _declared_params(doc: dict) -> dict[str, set[str]]:
+    """Per ontiq metric, the parameters it declares itself or through what it reads."""
+    data, reach = _payloads(doc), _reach(doc)
+    return {n: {p["name"] for x in r for p in data[x].get("params", [])} for n, r in reach.items()}
 
 
 def _windowed(doc: dict) -> set[str]:
-    """The ontiq metrics that hold a window themselves or through compose members and filter bases."""
-    metrics = {m["name"]: m for m in doc.get("metrics", [])}
-
-    def data(m):
-        return next((e["data"] for e in m.get("nonportable_extensions", []) if e.get("vendor_name") == "ONTIQ"), {})
-
-    def has(name: str, seen: frozenset) -> bool:
-        if name in seen or name not in metrics:
-            return False
-        d = data(metrics[name])
-        if "window" in d:
-            return True
-        refs = re.findall(r"[a-z][a-z0-9_]*", d["compose"]["expr"]) if "compose" in d else []
-        refs += [d["filter"]["base"]] if "filter" in d else []
-        return any(has(r, seen | {name}) for r in refs)
-    return {n for n in metrics if has(n, frozenset())}
+    """The ontiq metrics that hold a window themselves or through what they read."""
+    data, reach = _payloads(doc), _reach(doc)
+    return {n for n, r in reach.items() if any("window" in data[x] for x in r)}
 
 
 def _table(t: str) -> str:

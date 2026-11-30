@@ -237,11 +237,20 @@ class _Model:
         if own:
             sql += " FILTER (WHERE " + " AND ".join(own) + ")"
         if other:  # a condition on a dimension: an ONTIQ filter metric over the aggregate as a hidden base
-            if m.get("time") or m.get("context"):
-                raise Skip("a period shift or filter removal together with a filter on another table")
+            if m.get("time"):
+                raise Skip("a period shift together with a filter on another table")
+            filt = {"filter": {"base": self.base(key, home["name"], sql, expr == "*"), "where": " AND ".join(other)}}
             doc["expression"] = {"sql": sql}  # ontiq's K1427 fix replaces it with the portable expansion
-            doc["nonportable_extensions"] = _ext({"filter": {"base": self.base(key, home["name"], sql, expr == "*"),
-                                                             "where": " AND ".join(other)}})
+            if not m.get("context"):
+                doc["nonportable_extensions"] = _ext(filt)
+                return
+            # and a removal: the level of detail of that filter metric (a named base)
+            name = _unique(f"{self.metric_name[key]}_filtered", set(self.metric_name.values()) | set(self.metrics))
+            self.metrics[name] = {"name": name, "description": f"{key} before its filter removal",
+                                  "expression": {"sql": sql}, "nonportable_extensions": _ext(filt)}
+            dims, keep = self.removed(m["context"])
+            doc["nonportable_extensions"] = _ext({"lod": {"type": "exclude", "dimensions": dims, "base": name}})
+            doc["_removal"] = {"keep": keep, "dimensions": dims}
             return
         doc["expression"] = {"sql": sql}
         if expr == "*":  # COUNTROWS: no column names the home, so the metric lives on its dataset,
@@ -252,7 +261,9 @@ class _Model:
         if m.get("time"):
             doc["nonportable_extensions"] = _ext({"window": self.window(m["time"])})
         elif m.get("context"):
-            doc["nonportable_extensions"] = _ext({"lod": {"type": "exclude", "dimensions": self.removed(m["context"])}})
+            dims, keep = self.removed(m["context"])
+            doc["nonportable_extensions"] = _ext({"lod": {"type": "exclude", "dimensions": dims}})
+            doc["_removal"] = {"keep": keep, "dimensions": dims}
 
     def base(self, key: str, home: str, sql: str, rows: bool) -> str:
         """The hidden plain metric a filter metric filters; one per distinct aggregate."""
@@ -276,11 +287,15 @@ class _Model:
             raise Skip(f"a period shift of {shift} {unit} (only earlier periods convert)")
         return {"type": "offset", "periods": -shift, "unit": unit, "calculation": "value"}
 
-    def removed(self, context: list[dict]) -> list[str]:
+    def removed(self, context: list[dict]) -> tuple[list[str], str]:
+        """The fields a removal excludes, and what it keeps of the question's filters on them: `none` (ALL,
+        REMOVEFILTERS: the filters go too) or `filters` (ALLSELECTED: only the grouping goes). Both are an
+        exclude level of detail; biontiq sends a filter on such a field so that ontiq applies it or not."""
         dims: list[str] = []
+        keeps = {c.get("keep", "none") for c in context}
+        if len(keeps) > 1:
+            raise Skip("removes some filters as ALL does and others as ALLSELECTED does, on one metric")
         for c in context:
-            if c.get("keep", "none") != "none":
-                raise Skip("ALLSELECTED (removes the grouping but keeps the filters)")
             if c.get("level"):
                 raise Skip(f"removes the {c['level']} level of a date (ALL('Calendar'[Date].[{c['level'].title()}]))")
             if c.get("except"):
@@ -293,7 +308,7 @@ class _Model:
                 t = target.strip().strip("'")
                 for rt in self.layer.reachable(t):
                     dims += [f"{self.datasets[rt]['name']}.{f['name']}" for f in self.datasets.get(rt, {}).get("fields", [])]
-        return sorted(set(dims))
+        return sorted(set(dims)), keeps.pop()
 
     def compose(self, key: str, m: dict, doc: dict) -> None:
         members, params = [], []
@@ -359,8 +374,9 @@ class _Model:
                     self.result[key] = {"skipped": why}
             gone = set()
             for n, d in self.metrics.items():
-                comp, filt = _payload(d).get("compose"), _payload(d).get("filter")
-                if comp and set(re.findall(r"[a-z0-9_.]+", comp["expr"])) & names or filt and filt["base"] in names:
+                comp, filt, lod = _payload(d).get("compose"), _payload(d).get("filter"), _payload(d).get("lod") or {}
+                if comp and set(re.findall(r"[a-z0-9_.]+", comp["expr"])) & names or filt and filt["base"] in names \
+                        or lod.get("base") in names:
                     gone.add(n)
             why = "reads a metric ontiq refused"
             names = gone
@@ -375,7 +391,8 @@ class _Model:
         doc = {"version": "0.3.0.dev0", "name": snake(self.layer.model),
                "description": f"Power BI model {self.layer.model}, from its capture",
                "datasets": datasets, "relationships": self.relationships,
-               "metrics": [m for m in self.metrics.values() if "_dataset" not in m]}
+               "metrics": [{k: v for k, v in m.items() if not k.startswith("_")}
+                           for m in self.metrics.values() if "_dataset" not in m]}
         if self.variations:
             doc["nonportable_extensions"] = _ext({"variations": list(self.variations.values())})
         return doc
@@ -386,6 +403,7 @@ class _Model:
                 "fields": {f"{t}[{c}]": f for (t, c), f in self.field.items()},
                 "parameters": {p: {"default_assumed": (self.layer.spec["parameters"][p].get("default") is None)} | d
                                for p, d in self.params.items()},
+                "removals": {n: d["_removal"] for n, d in self.metrics.items() if "_removal" in d},
                 "notes": self.notes}
 
 
@@ -434,8 +452,12 @@ def _param(name: str, d: dict) -> dict:
         p["allowed"] = d["choices"]
     else:
         p |= {k: d[k] for k in ("min", "max") if d.get(k) is not None}
-    # Power BI's slider may have no default; ontiq needs one in range. conversion.yaml flags it.
-    p["default"] = d["default"] if d.get("default") is not None else (d.get("min") if "allowed" not in p else d["choices"][0])
+    # Power BI's slicer may have no default; ontiq needs one to load. It is a placeholder (conversion.yaml flags it
+    # default_assumed) that never computes a number: biontiq refuses a question that does not bind it.
+    if d.get("default") is not None:
+        p["default"] = d["default"]
+    else:
+        p["default"] = d["choices"][0] if "allowed" in p else d["min"] if d.get("min") is not None else 0
     return p
 
 
