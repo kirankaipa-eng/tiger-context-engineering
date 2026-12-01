@@ -247,6 +247,12 @@ class Analyst:
                     self.kit._keep(done[i][1])
         return "\n\n".join(f"R{first + i} {text}" for i, (text, _) in enumerate(done))
 
+    def fetch(self, steps: list[dict]) -> list[dict | None]:
+        """Each step's record, under the owner's scope, together; not kept for the page (the answer card's rows)."""
+        with ThreadPoolExecutor(AT_ONCE) as pool:
+            ctxs = [contextvars.copy_context() for _ in steps]
+            return [rec for _, rec in pool.map(lambda cs: cs[0].run(self._one, cs[1]), zip(ctxs, steps))]
+
     def _one(self, step: dict) -> tuple[str, dict | None]:
         key = lambda k: k if k in self.layer.metrics or ":" not in str(k) else str(k).split(":", 1)[1]  # noqa: E731 - "prior:total_pmpm_py", as the catalog lists it
         metrics, by = [key(k) for k in step.get("metrics") or []], list(step.get("by") or [])
@@ -463,10 +469,37 @@ class _Fast:
             results.append(got)
             t["steps"].append((time.monotonic() - t["start"], "explain", e, got))
             yield self._tool("explain", {}, got)
+        card = None
+        if os.environ.get("ANSWER_CARD", "on").lower() != "off":
+            with span("answer.card", **{"card.kind": r.kind}) as sp:
+                try:
+                    card = await asyncio.wait_for(asyncio.to_thread(self.card, r, p), 20)
+                except Exception as exc:  # noqa: BLE001 - no card is the page as before, never a failed answer
+                    LOG.warning(f"answer card skipped: {type(exc).__name__}: {exc}")
+                mark(sp, **{"card.blocks": ",".join((card or {}).get("blocks", {})) or None})
+        if card:
+            from . import answer_card
+            yield self._ev("pbi_card", card)
+            if extra := answer_card.summary(card):
+                results.append(extra)
         text = await asyncio.to_thread(self.write, message, r, results)
         t["answer"] = text
         yield self._ev("chunk", {"text": text})
         yield self._ev("result", {"type": "analysis", "answer": text})
+
+    def card(self, r, p: dict) -> dict | None:
+        """The answer card for this reading (answer_card.py): its rows fetched under the owner's scope."""
+        from . import answer_card
+        from .bi_agent import ASKER
+        a, explain = self.a, None
+        a._ready.wait(timeout=30)  # the latest month and the columns' values, read once at start
+        if p.get("explain"):
+            me = ASKER.get()
+            explain = next((x["explain"] for x in reversed(a.kit.results)
+                            if x.get("kind") == "explain" and x.get("asker") == me
+                            and x["explain"].get("metric") == p["explain"]["metric"]), None)
+        return answer_card.build(r.kind, r, a.fetch, date_column=a.date_column(), latest=a._latest, layer=a.layer,
+                                 columns=list(a._values or {}), explain=explain)
 
     def write(self, message: str, r, results: list[str]) -> str:
         """The answer from the numbers, by one LLM call (ANALYST_ANSWER_MODEL, default gpt-5.4)."""

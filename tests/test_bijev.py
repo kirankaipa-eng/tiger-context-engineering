@@ -170,11 +170,16 @@ def test_a_decided_question_runs_on_the_fast_path_with_one_llm_call(tmp_path, mo
         return [json.loads(line) async for line in orch.stream("Which state has the highest Total PMPM?")]
     events = asyncio.run(run())
     kinds = [e["type"] for e in events]
-    assert kinds == ["agent_status", "agent_tool_call", "agent_tool_call", "agent_tool_call", "agent_tool_call", "chunk", "result"]
+    assert kinds == ["agent_status", "agent_tool_call", "agent_tool_call", "agent_tool_call", "agent_tool_call", "pbi_card", "chunk",
+                     "result"]
+    card = events[5]["data"]  # the page's card: the ranking the answer is about, its title stated from its numbers
+    assert card["kind"] == "rank" and card["blocks"]["rank"]["leader"]["value"] == max(r["value"] for r in card["blocks"]["rank"]["rows"])
+    assert card["blocks"]["rank"]["title"].startswith(card["blocks"]["rank"]["leader"]["label"] + " leads ")
     tools_run = [(e["data"]["tool"], e["data"]["status"]) for e in events if e["type"] == "agent_tool_call"]
     assert tools_run == [("jev", "started"), ("jev", "completed"), ("compute", "started"), ("compute", "completed")]
     assert "R1 ok" in events[4]["data"]["summary"] and events[-1]["data"]["answer"] == "Total PMPM was $500."
     assert len(calls) == 1 and calls[0][1]["model"] == "gpt-5.4" and "Member[State]" in calls[0][0]
+    assert "Also computed for the page" in calls[0][0]  # the writer sees the card's comparisons
     assert kit.results[-1]["by"] == ["Member[State]"]  # the page draws what the fast path computed
 
 

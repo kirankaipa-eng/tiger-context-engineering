@@ -82,4 +82,7 @@ def test_the_steps_of_a_compute_run_inside_its_span(tmp_path, monkeypatch, spans
     done = spans.get_finished_spans()
     compute = next(s for s in done if s.name == "tool.compute")
     queries = [s for s in done if s.name == "engine.query" and s.context.trace_id == compute.context.trace_id]
-    assert queries and all(q.parent.span_id == compute.context.span_id for q in queries)  # (the warm-up's are their own)
+    card = next(s for s in done if s.name == "answer.card")
+    parents = {compute.context.span_id, card.context.span_id}
+    assert queries and all(q.parent.span_id in parents for q in queries)  # (the warm-up's are their own)
+    assert any(q.parent.span_id == compute.context.span_id for q in queries)
