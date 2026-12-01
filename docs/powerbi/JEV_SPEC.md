@@ -93,8 +93,20 @@ question Jev is not sure of goes to today's planner, unchanged. Without the sett
   (a snapshot fact keyed by an anchor date, such as claimants) is planned, carded and read by the date column it does
   reach, with that column's latest month (`Analyst.date_for`, `latest_for`). The planner's facts name those columns
   and their measures.
+- **One year named.** A decided reading of a question that names exactly one year, and no span ("by year", "since",
+  "vs"), is about that year (`one_year`), read fresh or as a follow-up.
+- **Only measures that answer.** A measure behind a report toggle with no default (Allowed / Net Plan Paid, PMPM /
+  PEPM) is not among Jev's options (`askable`): the planner can bind the toggle, Jev cannot.
 - **Naming the period.** The writer names the period at the grain the results show: a month as "September 2025", a
   quarter as "Q3 2025", a year as "2025", never a month for a yearly figure.
+
+## Display names (`binames.py`)
+
+What answers, cards, Jev's read-out and the planner's catalog call a measure: `names.yaml` beside `capture.yaml`,
+written once by an LLM from each measure's Power BI name, definition and Jev's description
+(`python -m insurance_context.binames <capture>`), editable by owners; a measure it does not name falls back to
+`humanize` (Total_PMPMNetPaid_Medical -> "PMPM net paid, medical"; a name already written for people is kept). The
+writer and the planner are told never to write a key or a Power BI field name.
 
 ## Acceptance
 

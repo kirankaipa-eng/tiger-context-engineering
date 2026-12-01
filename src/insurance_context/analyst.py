@@ -68,7 +68,8 @@ How to work:
 How to answer: two to four sentences for the actuarial and medical-economics team, in payer terms (PMPM, member
 months, utilization per 1,000, unit cost, ALOS, MLR, risk-adjusted PMPM, trend, mix). Lead with the metric, the cell
 and the period the results show, at their grain ("<Month> <year>" for a month, "Q3 <year>" for a quarter, the year
-alone for a year: never a month for a yearly figure). Quantify a change in absolute and percent terms, and attribute it to
+alone for a year: never a month for a yearly figure). Call a measure by its name in quotes in the catalog and in the
+results ("Medical PMPM, net paid"), never by its key or a Power BI field name with underscores. Quantify a change in absolute and percent terms, and attribute it to
 utilization, unit cost or mix when the drivers are given. Use only figures in the results; never state a share,
 significance, cause, seasonality or claims completion the results do not give. Figures with units: PMPM to two
 decimals, percents to one. No filler or editorializing, and no reference to the chart, the table or what is shown.
@@ -248,7 +249,8 @@ class Analyst:
 
     def labels(self) -> dict[str, str]:
         """Measure key -> its Power BI label."""
-        return {k: m.get("label", k) for k, m in self.layer.metrics.items()}
+        from .binames import name_of
+        return {k: name_of(m, k) for k, m in self.layer.metrics.items()}
 
     def facts(self) -> str:
         """This turn's facts: what the owner's scope applies, the latest month with data, today."""
@@ -319,7 +321,8 @@ class Analyst:
         record = {"kind": "compute", "columns": cols, "shown": rows[:ROWS], "metrics": metrics, "by": by, "filters": where,
                   "sql": sql, "ms": ms, "footnotes": footnotes}
         empty = not rows or all(v in (None, 0) for r in rows for c, v in zip(cols, r) if c in metrics)
-        names = ", ".join(self.layer.metrics[k].get("label", k) for k in metrics)
+        from .binames import name_of
+        names = ", ".join(f"{k} = \"{name_of(self.layer.metrics[k], k)}\"" for k in metrics)
         head = (f"{'empty' if empty else 'ok'} · {names}" + (f" by {', '.join(by)}" if by else "")
                 + f" · filters: {'; '.join(f'{c} = {v}' for c, v in where.items() if c not in scope) or 'none'}"
                 + (f" · owner's scope: {'; '.join(f'{c} = {v}' for c, v in scope.items())}" if scope else "")
@@ -424,6 +427,9 @@ Content
   month. With no cell filter the figures are for the total book of business: say "total book", never invent a cohort
   name. "Year over year" compares with the same month a year earlier, and only when that month is in the results;
   "month over month" with the month just before.
+- Call each measure by its name in quotes ("Medical PMPM, net paid"), the one the results give beside its key. Never
+  write a measure's key, its Power BI field name, underscores or run-together words (not total_pmpmnetpaid_medical,
+  not Total_PMPMNetPaid_Medical).
 - Speak the team's language: PMPM, member months, utilization per 1,000 (admits, days, ER visits, scripts), unit cost
   (cost per admit, per visit, per script), average length of stay, MLR, risk score and risk-adjusted PMPM, trend
   (month over month, year over year), mix, line of business, cohort.

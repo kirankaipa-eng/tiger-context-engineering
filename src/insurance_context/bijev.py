@@ -116,6 +116,17 @@ def capture_hash(folder: Path) -> str:
     return hashlib.sha256((Path(folder) / "capture.yaml").read_bytes()).hexdigest()[:16]
 
 
+def askable(layer, key: str) -> bool:
+    """A measure Jev may pick: one that answers without a choice nobody made. A measure behind a report toggle with no
+    default (Allowed / Net Plan Paid, PMPM / PEPM) is refused unless the question binds it; the planner can, Jev
+    cannot, so it is not among Jev's options."""
+    try:
+        params = layer.needs(key)["params"]
+    except Exception:  # noqa: BLE001 - a measure the layer cannot walk is not offered
+        return False
+    return all(p.get("default") is not None for p in params.values())
+
+
 def skeleton(analyst) -> dict:
     """The contract's options, from the capture: base measures, the analyst's columns with some of their values."""
     from .bi_agent import describe
@@ -124,7 +135,8 @@ def skeleton(analyst) -> dict:
     copy = copies(shown)
     measures = {k: {"label": layer.metrics[k].get("label", k), "definition": describe(layer, k)[:300]}
                 for k in sorted(shown)
-                if k not in copy and not _RETIRED.search(k) and not _TIME_VARIANT.search(k) and not _SEGMENT.search(k)}
+                if k not in copy and not _RETIRED.search(k) and not _TIME_VARIANT.search(k) and not _SEGMENT.search(k)
+                and askable(layer, k)}
     headline = [k for k in re.findall(r"^- ([a-z0-9_]+)", analyst.prompt(), re.M) if k in measures]
     columns = {c: {"values": [str(x) for x in (v or [])[:10]]} for c, v in sorted((analyst._values or {}).items())}
     for k in measures:  # the columns each measure can be broken down by (calibration asks only those)
@@ -582,8 +594,21 @@ class Reader:
             return Reading(q, why=f"Jev did not answer ({type(e).__name__}: {str(e)[:120]})",
                            ms=int((time.monotonic() - t) * 1000))
         r = self.decide(q, probs, previous=previous, offer_probs=offer_probs)
+        one_year(r, q)
         r.ms = int((time.monotonic() - t) * 1000)
         return r
+
+
+_SPAN = re.compile(r"\b(by|each|every|per) year\b|\bannual(ly)?\b|\b(since|from|through|until|between|vs|versus|compared?|against)\b",
+                   re.I)
+
+
+def one_year(r: Reading, q: str) -> None:
+    """A decided reading of a question that names one year, and no span of years, is about that year: "What was Rx
+    PMPM in 2024?" is 2024's figure, read fresh or as a follow-up that changes only the measure."""
+    years = set(re.findall(r"\b((?:19|20)\d\d)\b", q))
+    if r.decided and r.kind not in ("definition", "other") and len(years) == 1 and not _SPAN.search(q):
+        r.period, r.year = "named_year", years.pop()
 
 
 def reading_of_steps(steps: list[dict], latest: str | None) -> dict | None:

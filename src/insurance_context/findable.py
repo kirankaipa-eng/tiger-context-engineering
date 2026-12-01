@@ -108,7 +108,7 @@ class Catalog:
             more = [*split(" ".join(read)), *split(m.get("description") or ""), *split(" ".join(mine.get("also") or []))]
             tags = heard(name, self.terms)
             tags = [x for x in tags if x != "utilization"] if "unitcost" in tags else tags  # a cost per admit is a price, not a count
-            entry = {"label": str(m.get("label") or k), "about": " ".join(str(m.get("description") or "").split())[:160], "name": name, "words": list(dict.fromkeys([*name, *tags, *more])), "also": mine.get("also") or [],
+            entry = {"label": str(m.get("label") or k), "display": m.get("display"), "about": " ".join(str(m.get("description") or "").split())[:160], "name": name, "words": list(dict.fromkeys([*name, *tags, *more])), "also": mine.get("also") or [],
                      "role": mine.get("role") or role_of(k, name), "family": mine.get("family") or family_of(name)}
             self.metrics[k] = entry
             if entry["family"]:
@@ -124,7 +124,8 @@ class Catalog:
         lines: dict[str, list[str]] = {}
         for k, e in self.metrics.items():
             if e["role"] != "helper":
-                said = "" if split(e["label"]) == split(k) else f' "{e["label"]}"'  # a label that says more than its key is what to read
+                shown = e.get("display") or e["label"]  # the display name (names.yaml) is what answers call it
+                said = "" if split(shown) == split(k) else f' "{shown}"'  # a name that says more than its key is what to read
                 lines.setdefault(e["family"] or k, []).append(f"{e['role']}:{k}{said}" + (f" ({e['about']})" if e["about"] else ""))
         words = "; ".join(f"{t} = {', '.join(ps)}" for t, ps in self.terms.items())
         return "\n".join(" | ".join(ks) for ks in lines.values()) + f"\nBusiness words: {words}"

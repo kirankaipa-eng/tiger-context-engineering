@@ -18,6 +18,8 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 
+from .binames import humanize, name_of
+
 STATE_NAMES = {"AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas", "CA": "California", "CO": "Colorado",
                "CT": "Connecticut", "DE": "Delaware", "FL": "Florida", "GA": "Georgia", "HI": "Hawaii", "ID": "Idaho",
                "IL": "Illinois", "IN": "Indiana", "IA": "Iowa", "KS": "Kansas", "KY": "Kentucky", "LA": "Louisiana",
@@ -169,8 +171,9 @@ def index_block(rows: list[tuple[str, float]], column: str, ref: float, cell: st
     rows.sort(key=lambda x: -x[1])
     top, low = rows[0], rows[-1]
     times = top[1] / ref
-    title = (f"{top[0]} runs at {times:.1f}× the {cell} level" if times >= 1.05
-             else f"Every {column.lower()} sits close to the {cell} level")
+    ref_name = cell if cell.startswith("the ") else f"the {cell}"
+    title = (f"{top[0]} runs at {times:.1f}× {ref_name} level" if times >= 1.05
+             else f"Every {humanize(column).lower()} sits close to {ref_name} level")
     fused = title
     if year_ago:
         moved = ref - year_ago
@@ -294,7 +297,7 @@ def build(kind: str, reading, fetch: Callable[[list[dict]], list[dict | None]], 
                            explain=explain, plain=plain)
     m = reading.measure
     meta = layer.metrics.get(m, {})
-    label, fmt = meta.get("label", m), meta.get("format")
+    label, fmt = name_of(meta, m), meta.get("format")
     unit = unit_of(fmt)
     per = f"{date_column}:month"
     filters = {c: v for c, v in (reading.filters or {}).items()}
@@ -355,7 +358,7 @@ def build(kind: str, reading, fetch: Callable[[list[dict]], list[dict | None]], 
                 for u in [c for c in steps["pair"]["metrics"] if re.search(r"per_1_?000$", c)]:
                     for c in [c for c in steps["pair"]["metrics"] if c.startswith("cost_per_")]:
                         r = rect_block((val(b, m), val(n, m)), (val(b, u), val(n, u)), (val(b, c), val(n, c)), (b, n),
-                                       (layer.metrics[u].get("label", u), layer.metrics[c].get("label", c)))
+                                       (name_of(layer.metrics[u], u), name_of(layer.metrics[c], c)))
                         if r and "rect" not in blocks:
                             blocks["rect"] = r
     if not blocks:
@@ -420,7 +423,7 @@ def build_years(kind: str, reading, fetch, *, date_column: str, latest: str, lay
     marked as through its latest month, so a part year is never read as a whole one."""
     m = reading.measure
     meta = layer.metrics.get(m, {})
-    label, fmt = meta.get("label", m), meta.get("format")
+    label, fmt = name_of(meta, m), meta.get("format")
     unit = unit_of(fmt)
     per = f"{date_column}:year"
     year = str(getattr(reading, "year", "") or latest[:4])

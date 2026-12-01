@@ -82,3 +82,26 @@ def test_a_measure_that_does_not_reach_the_model_date_column_is_asked_by_its_own
     assert a.date_for(["pmpm"]) == "Bridge_Date[AsOfMonthEndDate]"
     assert a.date_for(["hcc"]) == "Bridge_AnchorDate[AnchorDate]"
     assert a.other_dates() == {"Bridge_AnchorDate[AnchorDate]": ["hcc"]}
+
+
+def test_a_question_naming_one_year_is_about_that_year_however_it_was_read():
+    from insurance_context.bijev import one_year
+    r = Reading("q", kind="level", measure="rx_pmpm", period="by_year", decided=True)
+    one_year(r, "What was pharmacy PMPM in 2024?")
+    assert (r.period, r.year) == ("named_year", "2024")
+    for q in ("Rx PMPM by year since 2023", "PMPM in 2025 vs 2024", "how has it moved from 2023"):
+        r = Reading("q", kind="movement", measure="rx_pmpm", period="by_year", decided=True)
+        one_year(r, q)
+        assert r.period == "by_year", q
+
+
+def test_a_measure_behind_a_toggle_with_no_default_is_not_among_jevs_options():
+    from insurance_context.bijev import askable
+    layer = NS(needs=lambda k: {"params": {"toggle": {"default": None}} if k == "switch" else {"pct": {"default": 5}}})
+    assert not askable(layer, "switch") and askable(layer, "plain")
+
+
+def test_the_index_title_reads_the_column_as_words_and_says_the_total_book_once():
+    idx = ac.index_block([("Large Group", 100.0), ("Mid-Market", 99.0)], "MarketSegmentCode", 100.0, "the total book",
+                         "number", None)
+    assert idx["title"] == "Every market segment code sits close to the total book level"

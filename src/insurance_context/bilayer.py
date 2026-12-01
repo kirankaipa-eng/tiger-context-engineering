@@ -290,7 +290,12 @@ class BILayer:
         if not path.exists():
             raise LayerError(f"no {CAPTURE} in {folder} (nor in {Path(folder) / 'capture'}); run "
                              f"`ictx pbi import <file.pbix> --out {folder}` first")
-        return cls(yaml.safe_load(path.read_text(encoding="utf-8")))
+        layer = cls(yaml.safe_load(path.read_text(encoding="utf-8")))
+        from .binames import load as display_names  # what answers call each measure (names.yaml), when it is there
+        for k, name in display_names(Path(folder)).items():
+            if k in layer.metrics:
+                layer.metrics[k]["display"] = name
+        return layer
 
     # ------------------------------------------------------------ what can be asked
 
