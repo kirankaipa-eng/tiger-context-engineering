@@ -20,6 +20,7 @@ import { EXPORT_GAPS, KIND_NAME, RATE, Visual, kindsFor, noteOf, type Data, type
 import type { ExhibitData } from "@/components/pbi-exhibit";
 import { ResultTable, SqlBlock, num } from "@/components/pbi";
 import { streamNdjson } from "@/lib/api";
+import { AnswerActivity, stepsOf, type Activity } from "@/components/answer-activity";
 import type { Chart } from "@/lib/dashboards";
 import { readAsked, tileOf, writeAsked } from "@/lib/desk";
 import { colLabel, columnTypes, readable, isDimension, pbi, type PbiMetric, type Result } from "@/lib/pbi";
@@ -323,7 +324,9 @@ async function layout(model: string, question: string, lead: ExhibitData, focus:
 
 /** One question of the conversation, with what came of it. `repeat`: its pictures are all above already. */
 /** `measure`: what the turn was about, for a follow-up that names none. */
-type Turn = { id: string; question: string; answer: string; views: View[]; focus: Focus; pending?: boolean; step?: string; chat?: boolean; error?: string; repeat?: boolean; note?: string; measure?: string[]; picture?: Picture };
+type Turn = { id: string; question: string; answer: string; views: View[]; focus: Focus; pending?: boolean; step?: string; chat?: boolean; error?: string; repeat?: boolean; note?: string; measure?: string[]; picture?: Picture;
+  /** when it was asked (ms), how long the answer took, and what the analyst did meanwhile */
+  started?: number; took?: number; activity?: Activity[] };
 const newTurn = (question: string): Turn => ({ id: Math.random().toString(36).slice(2, 10), question, answer: "", views: [], focus: [], pending: true, step: "Reading the question" });
 const SLOW_STEP = "Still on it. You can keep asking";
 /** A kept turn as saved (views under `specs`); one saved before views existed opens with its answer only. */
@@ -523,6 +526,7 @@ function Answer({ turn, model, labels, cache, live, step, first, setFocus, setVi
     <article id={`turn-${turn.id}`} className={first ? "" : "mt-12 border-t border-[var(--d-rule)] pt-10"}>
       <p className="text-[13px] font-semibold uppercase tracking-[.08em] text-[var(--d-muted)]">{first ? "You asked" : "Then you asked"}</p>
       <h1 className="cond mt-1 text-[22px] font-semibold leading-snug text-[var(--d-ink-2)]">{question}</h1>
+      <AnswerActivity items={turn.activity ?? []} started={turn.started} took={turn.took} live={live} />
       {/* the answer leads the turn, its own picture beside it: the numbers it states, drawn as the agent computed them */}
       <div className={`mt-4 overflow-hidden rounded-2xl border border-[var(--d-rule)] bg-[var(--d-sheet)] shadow-[0_1px_2px_rgba(0,0,0,.04)] ${picture || lead ? "grid lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]" : "max-w-4xl"}`}>
         <div className="flex flex-col px-7 py-6">
@@ -681,6 +685,14 @@ export default function AskPage() {
     const results: ExhibitData[] = [];
     let slow = false, chat = false;
     const setStep = (step: string) => { if (!slow) update(id, () => ({ step })); };
+    // the activity log: each item open until the next begins; times as the events arrive
+    const t0 = Date.now();
+    let writing = false;
+    const act = (change: (a: Activity[]) => Activity[]) => update(id, (t) => ({ activity: change(t.activity ?? []) }));
+    const closed = (a: Activity[]) => a.map((x) => (x.end ? x : { ...x, end: Date.now() }));
+    const begin = (label: string, extra: Partial<Activity> = {}) => act((a) => [...closed(a), { label, start: Date.now(), ...extra }]);
+    const finish = () => { act(closed); update(id, () => ({ took: Date.now() - t0 })); };
+    update(id, () => ({ started: t0, took: undefined, activity: [{ label: "Reading the question", start: t0 }] }));
     const late = setTimeout(() => { setStep(SLOW_STEP); slow = true; }, 15000);
     /** The pictures for what has come back. Choosing them is the slow part, so it starts with the first rows and is
         not done again unless more arrive. */
@@ -754,8 +766,19 @@ export default function AskPage() {
     following.current.add(ctrl);
     try {
       await streamNdjson(pbi.askPath(pbiModel), { message, session_id: session }, (e) => {
-        if (e.type === "chunk") { answer += e.data.text ?? ""; update(id, (t) => ({ answer: t.answer + (e.data.text ?? "") })); }
-        else if (e.type === "agent_tool_call" && e.data.status === "started") { answer = ""; update(id, () => ({ answer: "" })); if (STEP[e.data.tool]) setStep(STEP[e.data.tool]); }
+        if (e.type === "chunk") {
+          if (!writing && (e.data.text ?? "").trim()) { writing = true; begin("Writing the answer"); }
+          answer += e.data.text ?? ""; update(id, (t) => ({ answer: t.answer + (e.data.text ?? "") }));
+        }
+        else if (e.type === "agent_tool_call" && e.data.status === "started") {
+          writing = false; begin(STEP[e.data.tool] ?? e.data.tool);
+          answer = ""; update(id, () => ({ answer: "" })); if (STEP[e.data.tool]) setStep(STEP[e.data.tool]);
+        }
+        else if (e.type === "agent_tool_call" && e.data.status === "completed") {
+          const got = stepsOf(String(e.data.summary ?? ""));
+          act((a) => a.map((x, i) => (i === a.length - 1 && !x.end ? { ...x, ...got, end: Date.now() } : x)));
+          begin("Reading the results");
+        }
         else if (e.type === "pbi_result") {
           const d = e.data as any, r: ExhibitData = { ...d, filters: d.filters ?? {}, origin: "agent" };
           results.push(r);
@@ -774,7 +797,7 @@ export default function AskPage() {
           // breakdowns: it may have kept only the top rows it showed)
           if (r.kind === "compute" && !r.by.length) cache.current.set(key(r.metrics, r.by, r.filters), { columns: r.columns, rows: r.rows, sql: r.sql ?? "", ms: r.ms, warehouse: r.warehouse ?? "", truncated: false, notes: [], footnotes: d.footnotes ?? [] });
         } else if (e.type === "error") update(id, () => ({ error: e.data.message }));
-        else if (e.type === "result") { chat = e.data.type === "chat"; answer = answer || e.data.answer || ""; update(id, (t) => ({ answer: t.answer || e.data.answer || "" })); }
+        else if (e.type === "result") { chat = e.data.type === "chat"; answer = answer || e.data.answer || ""; update(id, (t) => ({ answer: t.answer || e.data.answer || "" })); finish(); }
       }, ctrl.signal);
       clearTimeout(soon);
       ended = true;
@@ -787,6 +810,7 @@ export default function AskPage() {
       else if (stopping.current.has(ctrl)) update(id, () => ({ pending: false }));
       // left for another chat: it stays pending, and is picked up when this chat reopens
     } finally {
+      update(id, (t) => (t.took === undefined && !t.pending ? { took: Date.now() - t0, activity: closed(t.activity ?? []) } : {}));
       clearTimeout(late);
       stopping.current.delete(ctrl);
       following.current.delete(ctrl);
