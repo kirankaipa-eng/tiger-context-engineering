@@ -79,7 +79,11 @@ _RESHAPE = ("Table.AddColumn", "Table.NestedJoin", "Table.ExpandTableColumn", "T
 _STEP = {"day": ("DAY", 1), "month": ("MONTH", 1), "quarter": ("MONTH", 3), "year": ("YEAR", 1)}
 _UNIT_KEY = {"year": "year({})", "quarter": "(year({0}) * 10 + quarter({0}))", "month": "strftime({}, '%Y-%m')"}
 _AGG_SQL = {"sum": "sum({})", "avg": "avg({})", "min": "min({})", "max": "max({})", "count": "count({})",
-            "count_distinct": "count(DISTINCT {})", "median": "median({})"}
+            "count_distinct": "count(DISTINCT {})", "median": "median({})",
+            # the column's value when the cell holds exactly one (DAX's SELECTEDVALUE), else NULL
+            "selected": "CASE WHEN count(DISTINCT {0}) = 1 THEN min({0}) END"}
+# in a filter: the values of T[C] (a table no relationship touches) under the question's filters on T
+_VALUES = re.compile(r"\{values:('(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_]*)\[([^\]]+)\]\}")
 
 
 class LayerError(ValueError):
@@ -431,6 +435,23 @@ class BILayer:
             text = _PARAM.sub(lambda m: scope.param(m.group(1)), text)
         return _COL.sub(lambda m: self._column_sql(_unq(m.group(1)), m.group(2), scope), text)
 
+    def _values(self, text: str, where: dict) -> str:
+        """{values:T[C]} as the distinct values of T[C] under the question's filters on T: T touches no
+        relationship, so only filters on its own columns narrow it (DAX's VALUES(T[C]))."""
+        def sub(m: re.Match) -> str:
+            t, c = _unq(m.group(1)), m.group(2)
+            conds = []
+            for d, v in where.items():
+                dt, dc, grain = parse_ref(d)
+                if dt != t:
+                    continue
+                if grain:
+                    raise LayerError(f"a filter on {d} with a grain narrows the list in {t}: not supported")
+                conds.append(_condition(f"v.{_ident(self._phys(dt, dc))}", v))
+            return (f"(SELECT DISTINCT v.{_ident(self._phys(t, c))} FROM {self._relation(t)} v"
+                    + (f" WHERE {' AND '.join(conds)}" if conds else "") + ")")
+        return _VALUES.sub(sub, text)
+
     def _dim(self, dim: str, scope: _Scope) -> str:
         table, column, grain = parse_ref(dim)
         if scope.shift and scope.shift[:2] == (table, column):
@@ -656,10 +677,16 @@ class BILayer:
             groups.setdefault((m["table"], tuple(m.get("filter") or []), tuple(sorted(t.items())) if t else None,
                                _frozen(m.get("context")), _frozen(m.get("latest"))), []).append(k)
         homes = sorted({g[0] for g in groups} | {self.metrics[x]["table"] for k in iters for x in self.leaves(k)})
+        listed = {_unq(x.group(1)) for k in leaves for f in self.metrics[k].get("filter") or [] for x in _VALUES.finditer(f)}
         for d in [*by, *where]:  # a column no metric's rows reach is a question the model cannot answer
             t, c, _ = parse_ref(d)
             if t not in self.tables or c not in (self.tables[t].get("columns") or {}):
                 raise LayerError(f"no column {ref(t, c)} in the warehouse mapping")
+            if t in listed:  # a list a metric reads ({values:T[C]}): its filters narrow the list
+                if d in by:
+                    raise LayerError(f"a metric asked reads the list in {t}, so each {ref(t, c)} would have a list of "
+                                     f"its own; filter by {ref(t, c)} instead of grouping by it")
+                continue
             if homes and t in self.tables and not any(t in self.reachable(h) for h in homes):
                 raise LayerError(f"{t} is not related to {', '.join(homes)}: rows of {', '.join(homes)} do not reach "
                                  f"{t} through the model's relationships, so no metric asked for has a value per "
@@ -718,7 +745,11 @@ class BILayer:
                 if any(j != f"k.d{n}" for n, _, j in kept):
                     raise LayerError(f"{label} compares its rows with a value computed per cell and reads a date "
                                      f"at another level; that combination is not supported")
-                inner = self.compile(scalars, by=by, where=where, row_filters=row_filters, params=params, raw=True)
+                # a filter that only narrows a list the metric reads ({values:T[C]}) does not reach the values
+                # compared with (T touches no relationship): DAX's SELECTEDVALUE of another table ignores it
+                own = {_unq(x.group(1)) for f in filters for x in _VALUES.finditer(f)}
+                inner = self.compile(scalars, by=by, where={d: v for d, v in where.items() if parse_ref(d)[0] not in own},
+                                     row_filters=row_filters, params=params, raw=True)
                 ctes.append(f"v{i} AS (\n  {inner}\n)")
                 cell = f"JOIN v{i} sv ON " + (" AND ".join(f"sv.{_ident(by[n])} IS NOT DISTINCT FROM {s}"
                                                           for n, s, _ in kept) or "TRUE")
@@ -736,7 +767,8 @@ class BILayer:
                 expr = "*" if m["expr"] == "*" else self._render(m["expr"], scope)
                 aggs.append(_AGG_SQL[m["agg"]].format(expr) + f" AS {k}")
                 src[k] = f"m{i}.{k}"
-            conds = [f"({self._render(_SCALAR.sub(lambda x: f'sv.{x.group(1)}', f), scope)})" for f in filters]
+            conds = [f"({self._render(_SCALAR.sub(lambda x: f'sv.{x.group(1)}', self._values(f, where)), scope)})"
+                     for f in filters]
             conds += self._security(table, row_filters, scope)
             for n, (d, v) in enumerate(gwhere):
                 if per and on_date(d):  # a running total's date filters chose its periods
@@ -1004,7 +1036,7 @@ class BILayer:
             filters = []
         scope, reach = _Scope(table, {}), self.reachable(table)
         removal = None if why else self._removal(m0, leaves[0])
-        conds = [f"({self._render(f, scope)})" for f in filters]
+        conds = [f"({self._render(self._values(f, where), scope)})" for f in filters]
         for d, v in where.items():
             if parse_ref(d)[0] not in reach:
                 continue  # a filter that does not reach the table leaves its rows alone

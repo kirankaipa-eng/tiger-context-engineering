@@ -132,5 +132,6 @@ def test_isblank_follows_dax_arithmetic(layer):
 def test_what_is_not_proved_is_refused_with_the_reason():
     out = daxcapture.capture(model())
     assert out["blank_coalesce"]["status"] == "not_captured" and "ISBLANK of COALESCE" in out["blank_coalesce"]["why"]
-    assert out["peers"]["status"] == "not_captured"
-    assert "TREATAS of a table (a list of another table's keys)" in out["peers"]["why"]
+    # TREATAS of a list from a table no relationship touches: tests/test_daxcapture_benchmark.py has its numbers
+    assert out["peers"]["filter"] == ["({Dim_MonthYear[MonthId]} IN {values:Peer[MonthId]}) AND "
+                                      "(({Dim_MonthYear[MonthId]} <> 1))"]

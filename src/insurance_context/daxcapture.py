@@ -1507,6 +1507,9 @@ def _condition(ctx: _Ctx, node, owner: str | None = None) -> str | None:
     if node[0] == "call" and node[1] == "KEEPFILTERS":
         return _condition(ctx, node[2][0], owner)
     if node[0] == "call" and node[1] == "TREATAS":
+        args = [a for a in node[2] if a is not None]
+        if len(args) == 2 and args[0][0] != "set":
+            return _treatas_table(ctx, args[0], args[1], owner)
         return _condition(ctx, _treatas(ctx, node), owner)
     if node[0] == "call" and node[1] == "FILTER":
         table, filters = _table_arg(ctx, node, owner)
@@ -1528,6 +1531,61 @@ def _treatas(ctx: _Ctx, node):
                                       "yet; TREATAS of a list of values ({v, ...}) is")
     items = values[1]  # the parser refuses rows of several values ({(1, 2)}) as syntax
     return ("bin", "=", target, items[0]) if len(items) == 1 else ("bin", "IN", target, ("set", items))
+
+
+def _treatas_table(ctx: _Ctx, values, target, owner: str | None) -> str:
+    """TREATAS(VALUES(B[c]), A[K]) and TREATAS(FILTER(VALUES(B[c]), cond), A[K]), B a table no relationship
+    touches (a list such as benchmark accounts): A[K] among B[c]'s values under the question's filters on B
+    ({values:B[c]}, which the layer reads), and cond with B[c] read as A[K], the value TREATAS gives it."""
+    if target[0] != "col":
+        raise Unsupported("function", "TREATAS onto something other than a column")
+    cond = None
+    if values[0] == "call" and values[1] == "FILTER" and len(values[2]) == 2 and None not in values[2]:
+        values, cond = values[2]
+    if not (values[0] == "call" and values[1] == "VALUES" and len(values[2]) == 1 and values[2][0] is not None
+            and values[2][0][0] == "col"):
+        raise Unsupported("function", "TREATAS of a table other than VALUES(T[C]) or FILTER(VALUES(T[C]), ...), "
+                                      "which is not captured")
+    src = values[2][0]
+    _column(ctx, src)
+    _column(ctx, target)
+    if any(src[1] in (r.from_table, r.to_table) for r in ctx.model.relationships):
+        raise Unsupported("function", f"TREATAS of {src[1]}[{src[2]}], a table with relationships: the filters "
+                                      "that reach it through them are not captured")
+    out = [f"{col(target[1], target[2])} IN {{values:{col(src[1], src[2])[1:-1]}}}"]
+    if cond is not None:
+        def onto(n):  # B[c] in the condition is the value TREATAS puts on A[K]; other nodes stay the same objects
+            if isinstance(n, tuple) and n[:1] == ("col",) and n[1:3] == src[1:3]:
+                return ("col", target[1], target[2])
+            if not isinstance(n, (tuple, list)) or isinstance(n, tuple) and id(n) in ctx.outer:
+                return n  # a VAR's value is computed once, outside the filter: keep it as it is
+            kids = [onto(x) for x in n]
+            if all(k is x for k, x in zip(kids, n)):
+                return n
+            return tuple(kids) if isinstance(n, tuple) else kids
+        moved = onto(cond)
+        if any(t == src[1] for t, _ in _row_cols(ctx, moved)):
+            raise Unsupported("function", f"TREATAS of a FILTER that reads {src[1]} beyond the column it lists")
+        out.append(_filtered(ctx, owner, _row_cols(ctx, moved), moved))
+    return " AND ".join(f"({x})" for x in out)
+
+
+def _selected_value(ctx: _Ctx, node) -> str | None:
+    """SELECTEDVALUE(T[C]) of a column a relationship touches, compared with rows in a filter: the column's
+    value when the question's cell has exactly one, else BLANK, which DAX compares as 0 (or ""): a cell that
+    names no single account excludes none. {@key} of a hidden `selected` part."""
+    if not (node[0] == "call" and node[1] == "SELECTEDVALUE" and node[2] and node[2][0] is not None
+            and node[2][0][0] == "col" and len([a for a in node[2] if a is not None]) == 1):
+        return None
+    t, c = node[2][0][1], node[2][0][2]
+    table = ctx.model.tables.get(t)
+    if table is None or table.column(c) is None or \
+            not any(t in (r.from_table, r.to_table) for r in ctx.model.relationships):
+        return None  # a slicer table or a what-if parameter: a value the question gives ({$key})
+    owner, _ = ctx.filter
+    key = _hidden(ctx, owner, {"table": t, "agg": "selected", "expr": col(t, c)})
+    zero = "''" if table.column(c).data_type == "string" else "0"
+    return f"coalesce({{@{key}}}, {zero})"
 
 
 def _filtered(ctx: _Ctx, owner: str | None, rows: list | None, node) -> str:
@@ -1618,6 +1676,9 @@ def _scalar(ctx: _Ctx, node) -> str:
     if ctx.iterating:
         raise Unsupported("context", "filters on a value computed outside an iterator, inside its per-value "
                                      "expression; DAX computes it once, not per value; not captured")
+    picked = _selected_value(ctx, node)
+    if picked is not None:
+        return picked
     transition = id(node) not in ctx.outer and _has_measure(ctx, node)
     ctx.filter = None
     try:
@@ -1678,7 +1739,8 @@ def _row(ctx: _Ctx, node) -> str:
         if dated is not None:
             return dated
         if fn == "SELECTEDVALUE":
-            return _parameter(ctx, args)
+            picked = _selected_value(ctx, node) if ctx.filter is not None else None
+            return picked if picked is not None else _parameter(ctx, args)
         if fn == "NOT":
             return f"(NOT {_row(ctx, args[0])})"
         if fn in ("AND", "OR") and len(args) == 2:
