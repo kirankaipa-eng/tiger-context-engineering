@@ -14,6 +14,7 @@ from __future__ import annotations
 import datetime as _dt
 import hashlib
 import json
+import logging
 import os
 import re
 import time
@@ -302,13 +303,15 @@ def warm() -> None:
             m.kit()
             if llm.configured():
                 _orchestrator(m)
-            print(f"[warm] {m.id} ready in {time.monotonic() - t:.1f}s", flush=True)
+            logging.getLogger("ctx.warm").info(f"[warm] {m.id} ready in {time.monotonic() - t:.1f}s")
         except Exception as exc:  # noqa: BLE001 - the first question opens it instead
-            print(f"[warm] {m.id}: {type(exc).__name__}: {exc}", flush=True)
+            logging.getLogger("ctx.warm").warning(f"[warm] {m.id}: {type(exc).__name__}: {exc}")
 
 
 @app.on_event("startup")
 def _warm_on_start() -> None:
+    from insurance_context import telemetry
+    telemetry.setup()  # the log and the spans first, so warming is logged
     if os.environ.get("WARM", "on").lower() != "off":
         import threading
         threading.Thread(target=warm, name="warm", daemon=True).start()

@@ -126,11 +126,21 @@ one offer, "Would you like …?", which the user may answer "yes".
   `follow_up` and goes to the planner.
 - **`decline`, or a follow-up to an answer with no reading:** goes to the planner.
 
-**The answer writer** (`WRITER` in `analyst.py`) writes as an analyst talking to a leader: the finding first, two to
-four sentences, rounded numbers with units, one interpretation (the gap, the direction, a change against its usual
-swing), no stock phrases ("What stands out is") and no remarks on the chart. It closes with one offer of a new next
-step the results do not answer: one measure, one slice named by its value, at most fourteen words, never what was
-just shown.
+**The answer writer** (`WRITER` in `analyst.py`; the planner's rules in `METHOD` and `desk_harness._SAY` say the
+same) writes for the actuarial and medical-economics team, in payer terms (PMPM, member months, utilization per
+1,000, unit cost, ALOS, MLR, risk-adjusted PMPM, trend, mix):
+- **The finding first:** the metric, the cell and the incurred month.
+- **Two to four sentences, at most six figures:** a summary, never a recital. A ranking gives the top, the next and
+  the gap. A trend gives the last month against the prior month and a year earlier, and the 12-month high and low.
+- **Changes in two forms:** absolute and percent, attributed to utilization, unit cost or mix when the drivers are
+  given.
+- **Figures:** PMPM to two decimals, percents to one. With no cell filter, the cell is "total book".
+- **Nothing the results do not give:** no share, significance, cause, seasonality or claims completion. No list of
+  what is missing, no filler, no reference to the chart.
+- **One offer** of the analytic next step, beginning "Would you like".
+
+**Periods:** `trend_12m` is thirteen months, the last twelve and the same month a year earlier, so a trend has its
+year over year.
 
 **A value that matches several columns** (OK: a member's state and a provider's) goes to the model's geography, else
 to the column the previous answer used. Otherwise it is left out as unclear. Matches are grouped by the words in the
@@ -139,3 +149,27 @@ question, so "Oklahoma" (a state, and a county of that name) counts once.
 **Calibration:** follow-up checks, made from a ranking by the geography. Each takes one of: "what about `<value>`",
 "same for `<measure>`", "break that down by `<column>` instead", "yes please" to its offer, "no thanks". They keep their
 exact words, and count in the cut-off like every other check.
+
+## Logging and tracing (`insurance_context/telemetry.py`)
+
+The same settings as tigerclaw's `backend/orchestrator/tracing.py`, so one collector serves both.
+
+- **Logging, always on.** `LOG_LEVEL` (INFO), `LOG_FORMAT` (`text` or `json`), `LOG_FILE` (also written there).
+  Each question logs an `answered` line with the seconds, the path (`fast` or `planner`), Jev's kind and confidence
+  or why it handed over, and the tools run. In json, each line carries the trace and span ids it was written in.
+  The full trace of a question follows unless `DESK_TRACE=off`.
+- **Tracing, where the spans go is a setting:**
+  - `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:6006`: any OTLP/HTTP collector (Arize Phoenix, Jaeger).
+  - `OTEL_TRACES_EXPORTER=console`: spans to the log, without a collector.
+  - Neither: tracing is off and costs nothing.
+
+  Also: `OTEL_SERVICE_NAME` (ctx-studio), `OTEL_PROJECT_NAME` (tce-analyst), `APP_ENV` (local).
+- **One question, one tree:**
+  - `analyst.turn` (path, ms, tool calls)
+    - `jev.read` (decided, kind, measure, by, period, filters, confidence, fallback, ms)
+    - `tool.compute`, `tool.explain`, `tool.describe`
+      - `ontiq.run` (metrics, by, filters, rows, ms, pool wait, refusal)
+    - `llm.write` (`gen_ai.request.model`, ms, characters)
+
+  The planner's tools are traced the same way.
+- **No text on spans by default.** The question and the answer stay in the log. `OTEL_CAPTURE_TEXT=on` adds them.

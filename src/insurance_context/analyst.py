@@ -27,6 +27,7 @@ import yaml
 
 from . import bi_agent as bi
 from . import findable, insurance
+from .telemetry import info, logger, mark, span, text_allowed
 from .agent_runtime import RunContext
 
 MAX_CALLS = 8        # tool calls one question may make
@@ -64,11 +65,15 @@ How to work:
 - A result's footnotes are on screen under its chart. Mention one only when it changes what a number means (a what-if
   value assumed, synthetic data, a value repeated across a grouping), in a few plain words.
 
-How to answer: one to three sentences for a business reader. Lead with the measure asked about, name the period
-(September 2026), give at most three numbers, and say what stands out. The chart and the table are on screen beside
-your words: do not repeat them. Say what the numbers show, never how they were found: no tools (compute,
-explain), steps, keys or SQL. End with at most one offer of one next step:
-"Would you like what is driving inpatient PMPM in Illinois?". A reply such as "sure" takes it.
+How to answer: two to four sentences for the actuarial and medical-economics team, in payer terms (PMPM, member
+months, utilization per 1,000, unit cost, ALOS, MLR, risk-adjusted PMPM, trend, mix). Lead with the metric, the cell
+and the incurred month (September 2026). Quantify a change in absolute and percent terms, and attribute it to
+utilization, unit cost or mix when the drivers are given. Use only figures in the results; never state a share,
+significance, cause, seasonality or claims completion the results do not give. Figures with units: PMPM to two
+decimals, percents to one. No filler or editorializing, and no reference to the chart, the table or what is shown.
+Never say how the numbers were found: no tools (compute, explain), steps, keys or SQL. End with one offer of the
+analytic next step, beginning "Would you like": "Would you like the utilization and unit-cost split of inpatient
+PMPM in Illinois?". A reply such as "sure" takes it.
 
 """
 
@@ -112,7 +117,7 @@ class Analyst:
                 try:
                     out[col] = self._latest_of(col, fixed)
                 except Exception as exc:  # noqa: BLE001 - said in the log; the value stays as written
-                    print(f"[analyst] scope {col}: latest not read ({exc})", file=sys.stderr, flush=True)
+                    LOG.warning(f"scope {col}: latest not read ({exc})")
             self._scope = out
         return self._scope
 
@@ -129,7 +134,7 @@ class Analyst:
                     if have:
                         return last(have)
             except Exception as exc:  # noqa: BLE001 - then the column's own last value, under its table's scope
-                print(f"[analyst] scope {col}: no value with {k[0]} ({str(exc)[:140]})", file=sys.stderr, flush=True)
+                LOG.warning(f"scope {col}: no value with {k[0]} ({str(exc)[:140]})")
         table = col.split("[")[0]
         same = {c: v for c, v in fixed.items() if c.split("[")[0] == table}
         held = [r[0] for r in self.kit.wh.query(self.kit._values_sql(col, self.kit.resolve(same)[0]), bi.MAX_VALUES + 1)[1]
@@ -180,7 +185,7 @@ class Analyst:
                         if r[-1] is not None]
                 self._latest = max(have) if have else None
         except Exception as exc:  # noqa: BLE001 - the prompt then says less; questions still run
-            print(f"[analyst] warming: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            LOG.warning(f"warming: {type(exc).__name__}: {exc}")
         finally:
             self._ready.set()
 
@@ -269,7 +274,7 @@ class Analyst:
             try:
                 why = self._why_empty(metrics, by, given, scope, step)
             except Exception as exc:  # noqa: BLE001 - a diagnosis that fails never costs the answer
-                print(f"[analyst] why empty: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                LOG.warning(f"why empty: {type(exc).__name__}: {exc}")
                 why = ""
             return head + why + foot, record
         table = bi._markdown(cols, [[bi._fmt(v) if c in metrics else str(v) for c, v in zip(cols, r)] for r in rows[:ROWS]])
@@ -333,6 +338,7 @@ def _num(v):
         return None
 
 
+LOG = logger("analyst")
 TRACE_CHARS = 600  # of one tool's input or output in the trace; a refusal is printed whole
 
 
@@ -348,23 +354,44 @@ def trace(question: str, t: dict) -> str:
     return "\n".join(lines)
 
 
-WRITER = """You are a senior health-plan analyst talking to a business leader. Write the answer the way you would say it
-across the table: the finding first, in your own words, grounded in the numbers below.
+WRITER = """You are a health-plan financial analyst presenting results to the actuarial and medical-economics team.
+Write as you would in a trend review: precise, technical, in payer terms, and grounded only in the results below.
 
-- Use only numbers in the results. If a result is empty or refused, say plainly what that means for the question.
-- Two to four sentences. Open with the answer itself (who or what, how much, which month), not by restating the
-  question. Name the period in words (September 2026). Use at most three or four numbers, rounded as a reader would
-  say them (952, $1.2M, 14%), with units.
-- Add the one piece of interpretation a leader needs: the gap, the direction, the size of a change against its usual
-  swing, what is unusual or reassuring. Prefer a concrete comparison over an adjective.
-- Vary your sentences. Do not use stock phrases ("What stands out is", "That shows", "It is worth noting", "Overall"),
-  do not describe the chart or table, and never mention what is or is not shown, tools, steps, keys or SQL.
-- Close with one offer of a genuinely new next step that these results do not already answer, phrased as a question
-  that begins "Would you like", so a reply of "yes" can take it. One measure, one slice, one ask, in at most fourteen
-  words after "Would you like", naming the slice by its value: "Would you like what is driving Rx PMPM in Oklahoma?",
-  "Would you like how inpatient PMPM in Illinois has moved over the past year?", "Would you like Rx PMPM by plan in
-  Oklahoma?". Pick the slice that leads or moved most. Never offer what you just answered, a breakdown already
-  given, two things at once, or a vague "more detail".
+Content
+- Use only figures in the results; derive nothing you cannot compute from them (a difference or a percent change of
+  two given figures is fine). If a result is empty or refused, state what that means for the question.
+- Lead with the finding: the metric, the cell (state, line of business, plan, cohort) and the incurred month
+  (September 2026). Two to four sentences and at most six figures in all, however many rows the results hold: an
+  analyst summarizes, never recites. A ranking: the top, the next, the gap, and the bottom only if it matters. A
+  trend: where it ended, against the prior month and a year earlier, and the 12-month high and low; never month by
+  month. With no cell filter the figures are for the total book of business: say "total book", never invent a cohort
+  name. "Year over year" compares with the same month a year earlier, and only when that month is in the results;
+  "month over month" with the month just before.
+- Speak the team's language: PMPM, member months, utilization per 1,000 (admits, days, ER visits, scripts), unit cost
+  (cost per admit, per visit, per script), average length of stay, MLR, risk score and risk-adjusted PMPM, trend
+  (month over month, year over year), mix, line of business, cohort.
+- When a change is given, quantify it in both forms: absolute PMPM (or per 1,000) and percent. When drivers are
+  given, attribute the change: utilization versus unit cost versus mix, with each component's figure.
+- Judge a change against its usual month-to-month variation only when the results give that variation; otherwise
+  do not call anything significant, material, noise or an outlier.
+- Never state a share of a total that the results do not give, never generalize beyond the cells returned, and never
+  assert claims completion, IBNR, seasonality or a cause the results do not contain. Do not list what the results
+  lack or what cannot be concluded, and do not announce what comes next ("The next cut is ..."): the offer is where
+  a missing cut goes.
+
+Form
+- Figures with units: PMPM in dollars to two decimals ($952.04 PMPM), percents to one decimal (8.4%), per 1,000 to
+  one decimal, large dollars abbreviated ($934.2K, $1.2M). Name the cell for every figure.
+- No conversational filler or editorializing ("That gives you", "worth a look", "merit attention", "clearly", "the
+  lead is real"). No stock openers ("What stands out is", "Overall", "It is worth noting"). Do not refer to the
+  chart, the table, or what is "shown", "visible" or "here"; never mention tools, steps, keys or SQL.
+- Close with one offer of the analytic next step these results do not already answer, as a question beginning
+  "Would you like", so a reply of "yes" can take it: one metric, one cell named by its value, at most fourteen words
+  after "Would you like", naming the cell by its value, never by a figure. Prefer the decomposition an actuary would
+  ask for next: "Would you like the utilization
+  and unit-cost split of inpatient PMPM in Illinois?", "Would you like Rx PMPM by drug class for Oklahoma?",
+  "Would you like Total PMPM trend for Medicare Advantage over the past 12 months?". Never offer what was just
+  answered, a breakdown already given, two things at once, or "more detail".
 """
 
 
@@ -405,24 +432,30 @@ class _Fast:
         results = []
         if p["describe"]:
             yield self._tool("describe", {"metric": p["describe"]})
-            got = await asyncio.to_thread(a.describe, p["describe"])
+            with span("tool.describe", **{"tool.name": "describe", "tool.args": {"metric": p["describe"]}}):
+                got = await asyncio.to_thread(a.describe, p["describe"])
             results.append(got)
             t["steps"].append((time.monotonic() - t["start"], "describe", {"metric": p["describe"]}, got))
             yield self._tool("describe", {}, got)
         if p["steps"]:
             yield self._tool("compute", {"steps": p["steps"]})
-            got = await asyncio.to_thread(a.compute, p["steps"])
+            at = time.monotonic()
+            with span("tool.compute", **{"tool.name": "compute", "tool.args": {"steps": p["steps"]}}) as sp:
+                got = await asyncio.to_thread(a.compute, p["steps"])
+                mark(sp, **{"tool.ms": round((time.monotonic() - at) * 1000), "tool.refused": "refused" in str(got)[:400]})
             results.append(got)
             t["steps"].append((time.monotonic() - t["start"], "compute", {"steps": p["steps"]}, got))
             yield self._tool("compute", {}, got)
         if p["explain"]:
             e = p["explain"]
             yield self._tool("explain", e)
-            try:
-                got = await asyncio.wait_for(asyncio.to_thread(a.explain, e["metric"], e["period"], e["now"], e["before"],
-                                                               e["filters"]), EXPLAIN_SECONDS)
-            except TimeoutError:
-                got = "refused: the warehouse did not answer in time."
+            with span("tool.explain", **{"tool.name": "explain", "tool.args": e}) as sp:
+                try:
+                    got = await asyncio.wait_for(asyncio.to_thread(a.explain, e["metric"], e["period"], e["now"], e["before"],
+                                                                   e["filters"]), EXPLAIN_SECONDS)
+                except TimeoutError:
+                    got = "refused: the warehouse did not answer in time."
+                    mark(sp, **{"tool.refused": True, "tool.timeout": True})
             results.append(got)
             t["steps"].append((time.monotonic() - t["start"], "explain", e, got))
             yield self._tool("explain", {}, got)
@@ -435,8 +468,15 @@ class _Fast:
         """The answer from the numbers, by one LLM call (ANALYST_ANSWER_MODEL, default gpt-5.4)."""
         from . import llm
         prompt = (f"Question: {message}\nRead as: {r.said(self.a.labels())}\n\nResults:\n\n" + "\n\n".join(results))
-        return llm.complete(prompt, system=WRITER + "\n" + insurance.SAY + "\n\n" + self.a.facts(),
-                            model=os.environ.get("ANALYST_ANSWER_MODEL", "gpt-5.4"), timeout=120).strip()
+        model = os.environ.get("ANALYST_ANSWER_MODEL", "gpt-5.4")
+        system = WRITER + "\n" + insurance.SAY + "\n\n" + self.a.facts()
+        at = time.monotonic()
+        with span("llm.write", **{"gen_ai.operation.name": "chat", "gen_ai.request.model": model,
+                                  "llm.prompt_chars": len(prompt) + len(system)}) as sp:
+            text = llm.complete(prompt, system=system, model=model, timeout=120).strip()
+            mark(sp, **{"llm.ms": round((time.monotonic() - at) * 1000), "llm.output_chars": len(text),
+                        "gen_ai.completion": text if text_allowed() else None})
+        return text
 
 
 def install(kit, folder=None):
@@ -484,11 +524,13 @@ def install(kit, folder=None):
                     t.setdefault("steps", []).append((time.monotonic() - t["start"], fn.__name__, kw, ENOUGH))
                     return ENOUGH
             at = time.monotonic()
-            try:
-                out = await fn(ctx, **kw)
-            except Exception as exc:  # noqa: BLE001 - a tool that breaks is said to the model, never the end of the answer
-                print(f"[analyst] {fn.__name__} failed:\n{traceback.format_exc()}", file=sys.stderr, flush=True)
-                out = f"refused: {fn.__name__} failed ({type(exc).__name__}: {exc}). Answer from what you have."
+            with span(f"tool.{fn.__name__}", **{"tool.name": fn.__name__, "tool.args": kw}) as sp:
+                try:
+                    out = await fn(ctx, **kw)
+                except Exception as exc:  # noqa: BLE001 - a tool that breaks is said to the model, never the end of the answer
+                    LOG.exception(f"{fn.__name__} failed")
+                    out = f"refused: {fn.__name__} failed ({type(exc).__name__}: {exc}). Answer from what you have."
+                mark(sp, **{"tool.ms": round((time.monotonic() - at) * 1000), "tool.refused": str(out).startswith("refused")})
             if t is not None:
                 t.setdefault("steps", []).append((at - t["start"], fn.__name__, kw, out))
             return out
@@ -505,38 +547,54 @@ def install(kit, folder=None):
                                                         http_async_client=http, max_retries=2, temperature=float(temp))
 
         async def stream(message, session_id="default", **kw):
-            t = {"calls": 0, "start": time.monotonic(), "n": 0, "tools": [], "steps": [], "answer": ""}
+            t = {"calls": 0, "start": time.monotonic(), "n": 0, "tools": [], "steps": [], "answer": "", "path": "planner"}
             TURN.set(t)
             reading = None
-            try:
-                if (reader := jev.reader()) is not None:
-                    reading = await reader.read(message, previous=jev.memory.get(session_id))
-                    t["steps"].append((time.monotonic() - t["start"], "jev", {"question": message},
-                                       reading.said(a.labels()) if reading.decided else f"falls back: {reading.why}"))
-                    if reading.decided:
-                        try:
-                            async for line in jev.answer(message, reading, t):
-                                yield line
-                            return
-                        except Exception as exc:  # noqa: BLE001 - the planner answers instead, said in the log
-                            print(f"[jev] fast path failed, the planner answers: {type(exc).__name__}: {exc}",
-                                  file=sys.stderr, flush=True)
-                async for line in inner(message, session_id=session_id, system_prompt=f"{base}\n\n{await asyncio.to_thread(a.facts)}", **kw):
-                    if '"type": "result"' in line[:40] or '"type": "error"' in line[:40]:
-                        d = json.loads(line).get("data") or {}
-                        t["answer"] = d.get("answer") or (f"error: {d.get('message')}" if d.get("message") else t["answer"])
-                    yield line
-            finally:
-                if jev.folder is not None:  # what the next message may follow up on: this answer's reading and its offer
-                    from .bijev import offer_of, reading_of_steps
-                    shown = [s for _, name, given, _ in t["steps"] if name == "compute" for s in (given or {}).get("steps", [])]
-                    jev.memory[session_id] = {"question": message, "offer": offer_of(t["answer"]),
-                                              "reading": reading.plain() if reading is not None and reading.decided
-                                              else reading_of_steps(shown, a._latest)}
-                print(f"[analyst] {time.monotonic() - t['start']:.1f}s, {t['calls']} tool calls: {', '.join(t['tools']) or 'none'}",
-                      file=sys.stderr, flush=True)
-                if os.environ.get("DESK_TRACE", "on").lower() != "off":
-                    print(trace(message, t), file=sys.stderr, flush=True)
+            with span("analyst.turn", **{"analyst.model": a.layer.model, "session.id": session_id,
+                                         "analyst.question": message if text_allowed() else None}) as turn:
+                try:
+                    if (reader := jev.reader()) is not None:
+                        with span("jev.read", **{"jev.cutoff": reader.cut, "jev.follow_up": session_id in jev.memory}) as sp:
+                            reading = await reader.read(message, previous=jev.memory.get(session_id))
+                            mark(sp, **{"jev.decided": reading.decided, "jev.kind": reading.kind, "jev.measure": reading.measure,
+                                        "jev.by": reading.by, "jev.period": reading.period, "jev.filters": reading.filters or None,
+                                        "jev.confidence": reading.confidence, "jev.via": reading.via or None,
+                                        "jev.fallback": reading.why or None, "jev.ms": reading.ms})
+                        t["steps"].append((time.monotonic() - t["start"], "jev", {"question": message},
+                                           reading.said(a.labels()) if reading.decided else f"falls back: {reading.why}"))
+                        if reading.decided:
+                            try:
+                                t["path"] = "fast"
+                                async for line in jev.answer(message, reading, t):
+                                    yield line
+                                return
+                            except Exception as exc:  # noqa: BLE001 - the planner answers instead, said in the log
+                                t["path"] = "planner (fast path failed)"
+                                LOG.warning(f"jev fast path failed, the planner answers: {type(exc).__name__}: {exc}")
+                    async for line in inner(message, session_id=session_id, system_prompt=f"{base}\n\n{await asyncio.to_thread(a.facts)}", **kw):
+                        if '"type": "result"' in line[:40] or '"type": "error"' in line[:40]:
+                            d = json.loads(line).get("data") or {}
+                            t["answer"] = d.get("answer") or (f"error: {d.get('message')}" if d.get("message") else t["answer"])
+                        yield line
+                finally:
+                    if jev.folder is not None:  # what the next message may follow up on: this answer's reading and its offer
+                        from .bijev import offer_of, reading_of_steps
+                        shown = [s for _, name, given, _ in t["steps"] if name == "compute" for s in (given or {}).get("steps", [])]
+                        jev.memory[session_id] = {"question": message, "offer": offer_of(t["answer"]),
+                                                  "reading": reading.plain() if reading is not None and reading.decided
+                                                  else reading_of_steps(shown, a._latest)}
+                    took = time.monotonic() - t["start"]
+                    mark(turn, **{"analyst.path": t["path"], "analyst.ms": round(took * 1000), "analyst.tool_calls": t["calls"],
+                                  "analyst.tools": ",".join(t["tools"] or [s[1] for s in t["steps"] if s[1] != "jev"]) or None,
+                                  "analyst.answer": t["answer"] if text_allowed() else None,
+                                  "analyst.answer_chars": len(t["answer"] or "")})
+                    info(LOG, "answered", seconds=round(took, 2), path=t["path"], session=session_id,
+                         kind=getattr(reading, "kind", None) if reading is not None and reading.decided else None,
+                         confidence=getattr(reading, "confidence", None) if reading is not None and reading.decided else None,
+                         fallback=reading.why if reading is not None and not reading.decided else None,
+                         tools=",".join(t["tools"] or [s[1] for s in t["steps"] if s[1] != "jev"]) or "none")
+                    if os.environ.get("DESK_TRACE", "on").lower() != "off":
+                        LOG.info(trace(message, t))
 
         orch.stream = stream
         return orch

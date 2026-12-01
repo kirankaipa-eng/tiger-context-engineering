@@ -33,6 +33,7 @@ mcp = ["mcp>=1.30,<2", "PyJWT[crypto]>=2.8", "uvicorn>=0.30"]  # ictx pbi serve:
 analysis = ["scipy>=1.14", "statsmodels>=0.14", "scikit-learn>=1.5", "pyarrow>=18"]
 # the analyst's fast path: Jev decides the plan (docs/powerbi/JEV_SPEC.md)
 jev = ["typesafe-sdk>=0.7.2"]
+otel = ["opentelemetry-sdk>=1.30", "opentelemetry-exporter-otlp-proto-http>=1.30"]
 
 [project.scripts]
 ictx = "insurance_context.cli:main"

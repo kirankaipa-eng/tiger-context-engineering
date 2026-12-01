@@ -116,7 +116,8 @@ def test_each_kind_has_its_steps():
                                                  "order_by": "m", "ascending": False, "show": True}
     r.kind, r.by, r.period = "movement", NONE, "trend_12m"
     s = plan(r, d, "2026-09")["steps"][0]
-    assert s["by"] == [f"{d}:month"] and s["filters"][f"{d}:month"] == months("trend_12m", "2026-09") and len(s["filters"][f"{d}:month"]) == 12
+    assert s["by"] == [f"{d}:month"] and s["filters"][f"{d}:month"] == months("trend_12m", "2026-09") and len(s["filters"][f"{d}:month"]) == 13
+    assert months("trend_12m", "2026-09")[0] == "2025-09"  # the same month a year earlier: year over year is there
     r.kind, r.period = "why", "vs_year_ago"
     p = plan(r, d, "2026-09")
     assert p["explain"] == {"metric": "m", "period": f"{d}:month", "now": "2026-09", "before": "2025-09", "filters": None}
@@ -127,7 +128,8 @@ def test_each_kind_has_its_steps():
 
 # ------------------------------------------------------------------ the fast path, end to end
 
-def test_a_decided_question_runs_on_the_fast_path_with_one_llm_call(tmp_path, monkeypatch):
+def fast_orch(tmp_path, monkeypatch):
+    """The demo model's analyst with the fast path on, Jev and the LLM faked: (orch, kit, llm calls)."""
     if not (DEMO / "pilot.duckdb").exists():
         pytest.skip("the demo model is not built here")
     from insurance_context import analyst, llm
@@ -158,7 +160,11 @@ def test_a_decided_question_runs_on_the_fast_path_with_one_llm_call(tmp_path, mo
             raise AssertionError("the planner ran")
             yield ""
 
-    orch = wrap(Orch())
+    return wrap(Orch()), kit, calls
+
+
+def test_a_decided_question_runs_on_the_fast_path_with_one_llm_call(tmp_path, monkeypatch):
+    orch, kit, calls = fast_orch(tmp_path, monkeypatch)
 
     async def run():
         return [json.loads(line) async for line in orch.stream("Which state has the highest Total PMPM?")]
@@ -331,3 +337,24 @@ def test_the_measures_and_columns_own_words_are_not_values():
     assert r.named("Which provider specialty has the highest denial rate?",
                    names=r.names_of("denial_rate", "Provider[Specialty]")) == {}
     assert r.named("How many claims were denied?", names=r.names_of("claims", None)) == {"'Medical Claims'[Status]": ["Denied"]}
+
+
+def test_a_message_after_an_answer_is_read_alone_and_against_it_at_once(reader):
+    from types import SimpleNamespace as NS
+
+    def answer(top):
+        return NS(answers={k: NS(probabilities={top[k]: 0.9}) for k in ("kind", "measure", "by", "period")}
+                  | {"change": NS(probabilities={"new": 0.9}), "accepts_offer": NS(noul=0.1)})
+
+    class Client:
+        seen = []
+
+        async def system_one(self, state, questions, model=None):
+            self.seen.append("previous_answer" in state)
+            return answer({"kind": "level" if "previous_answer" in state else "rank", "measure": "rx_pmpm",
+                           "by": "Member[State]", "period": "latest_month"})
+    p = asyncio.run(reader.ask("Which state has the highest Rx PMPM?", Client(), previous=PREV))
+    assert sorted(Client.seen) == [False, True]
+    assert max(p["kind"], key=p["kind"].get) == "rank"  # the question's own reading, unmuddied by the previous answer
+    assert max(p["follow"]["kind"], key=p["follow"]["kind"].get) == "level" and p["change"] == {"new": 0.9}
+    assert not bijev._PERIOD_WORDS.search("Commercial vs Medicare Advantage readmission rate")

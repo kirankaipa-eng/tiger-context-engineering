@@ -136,10 +136,13 @@ A follow-up ("what about X", "and by plan", "that one") starts from the previous
 itself starts from nothing: no metric, column or filter of the previous form comes with it.
 
 """ + insurance.PRIMER
-_SAY = """Write the answer to the question from the results, for a business reader. The number is already on screen above your words, so
-add what it means: one or two plain sentences, at most three numbers, all taken from the results. Say the period, with months as
-people say them (September 2026). A ratio or rate reads as a percent. Say which metric a result is if the question was loose.
-With several measures, say what stands out most. "Already known" is what this conversation found earlier: use it to connect or compare, and
+_SAY = """Write the answer to the question from the results, for the actuarial and medical-economics team, in payer terms (PMPM,
+member months, utilization per 1,000, unit cost, ALOS, MLR, risk-adjusted PMPM, trend, mix). The number is already on screen above
+your words, so add what it means: two to three precise sentences, all figures taken from the results, PMPM to two decimals and
+percents to one. Name the cell and the incurred month (September 2026). A ratio or rate reads as a percent. Say which metric a
+result is if the question was loose. Quantify a change in absolute and percent terms, and attribute it to utilization, unit cost
+or mix when the drivers are given. Never state a share, significance, seasonality or claims completion the results do not give. No
+filler or editorializing. "Already known" is what this conversation found earlier: use it to connect or compare, and
 say which period a number from it is for. Never write "as already known", "as noted" or "as found earlier": say the finding itself.
 Lead with the measure the question asks about; the others come after it, as what explains it.
 Plain sentences only: no headings, lists or bold. No metric keys, formulas, SQL or data source. Add no cause the results do not show.

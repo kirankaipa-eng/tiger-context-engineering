@@ -15,6 +15,7 @@ import json
 import os
 import re
 import queue
+import time
 import subprocess
 import threading
 from itertools import pairwise
@@ -235,7 +236,21 @@ class OntiqEngine:
               params: dict | None = None, row_filters: dict[str, str] | None = None,
               limit: int | None = None) -> tuple[list[str], list[tuple], str, list[str]]:
         """Columns, rows (at most `limit`), the request as text, and notes. Raises LayerError with
-        ontiq's code and message when it refuses."""
+        ontiq's code and message when it refuses. Traced as `ontiq.run`."""
+        from .telemetry import mark, span
+        t = time.monotonic()
+        with span("ontiq.run", **{"ontiq.metrics": list(metrics), "ontiq.by": list(by or []),
+                                  "ontiq.filters": sorted(where or {}), "ontiq.sessions": len(self._sessions)}) as sp:
+            try:
+                out = self._query(metrics, by, where, top, order_by, ascending, params, row_filters, limit)
+            except LayerError as exc:
+                mark(sp, **{"ontiq.ok": False, "ontiq.refused": str(exc)[:300], "ontiq.ms": round((time.monotonic() - t) * 1000)})
+                raise
+            mark(sp, **{"ontiq.ok": True, "ontiq.rows": len(out[1]), "ontiq.ms": round((time.monotonic() - t) * 1000),
+                        "ontiq.warnings": max(0, len(out[3]) - 1)})
+            return out
+
+    def _query(self, metrics, by, where, top, order_by, ascending, params, row_filters, limit):
         by = list(by or [])
         self.unbound(metrics, params)
         req, notes = self.request(metrics, by, where, top, order_by, ascending, params, row_filters)
@@ -271,7 +286,14 @@ class OntiqEngine:
     def send(self, req: dict) -> dict:
         """One request on a free session of the pool, waiting for one when all are busy."""
         line = json.dumps({"command": "run", "request": req}) + "\n"
+        waited = time.monotonic()
         session = self._free.get()
+        from .telemetry import mark
+        try:
+            from opentelemetry import trace as _t
+            mark(_t.get_current_span(), **{"ontiq.pool_wait_ms": round((time.monotonic() - waited) * 1000)})
+        except ImportError:
+            pass
         try:
             for attempt in (1, 2):  # a session that died is started again, once
                 session.start(self.cmd)

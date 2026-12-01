@@ -18,6 +18,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import sys
@@ -75,7 +76,7 @@ PERIOD_ALIKE = {"level": [("latest_month", "last_vs_prior_month")], "rank": [("l
                 "rank_movement": [("vs_year_ago", "trend_12m", "year_to_date")]}
 COPY_FAMILY = 5  # a suffix this many measures share is a segment ("_hmo", "_government"), not a measure of its own
 _PERIOD_WORDS = re.compile(r"\b(month|months|year|years|ytd|quarter|week|today|yesterday|trend|trending|over time|since|"
-                           r"last|prior|previous|ago|versus|vs|recent|recently|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|"
+                           r"last|prior|previous|ago|recent|recently|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|"
                            r"nov|dec|20\d\d)\b", re.I)
 STATES = {"alabama": "AL", "alaska": "AK", "arizona": "AZ", "arkansas": "AR", "california": "CA", "colorado": "CO",
           "connecticut": "CT", "delaware": "DE", "florida": "FL", "georgia": "GA", "hawaii": "HI", "idaho": "ID",
@@ -309,14 +310,14 @@ class Reader:
             return None
         path = Path(folder) / "jev" / "contract.json"
         if not path.exists():
-            print(f"[jev] no contract at {path}: the planner answers", file=sys.stderr)
+            logging.getLogger("ctx.jev").warning(f"no contract at {path}: the planner answers")
             return None
         c = json.loads(path.read_text(encoding="utf-8"))
         if not c.get("enabled"):
-            print("[jev] the contract is not enabled (no cut-off decides enough): the planner answers", file=sys.stderr)
+            logging.getLogger("ctx.jev").warning("the contract is not enabled (no cut-off decides enough): the planner answers")
             return None
         if c.get("capture") != capture_hash(Path(folder)):
-            print("[jev] the contract is stale (the capture changed): the planner answers", file=sys.stderr)
+            logging.getLogger("ctx.jev").warning("the contract is stale (the capture changed): the planner answers")
             return None
         return cls(c, getattr(analyst, "_values", None) or {})
 
@@ -360,6 +361,16 @@ class Reader:
         from typesafe_sdk import AsyncTypeSafeClient
         client = client or AsyncTypeSafeClient()
         state = {"question": q, "latest_month_with_data": self.c.get("latest", "")}
+        if previous:  # read twice at once: alone (a complete question is read as if it came first) and with the previous
+            alone, follow = await asyncio.gather(self.ask(q, client), self._ask_following(q, client, previous, state))
+            return {**alone, "change": follow["change"], "accepts_offer": follow["accepts_offer"],
+                    "follow": {k: follow[k] for k in ("kind", "measure", "by", "period")}}
+        r = await client.system_one(state, self.questions(q, None), model=os.environ.get("JEV_MODEL") or None)
+        return self._probs(r)
+
+    async def _ask_following(self, q: str, client, previous: dict, state: dict) -> dict:
+        """The message read against the previous answer: what it changes, whether it takes the offer."""
+        state = dict(state)
         if previous:
             state["previous_answer"] = {k: previous.get(k) for k in ("question", "reading", "offer") if previous.get(k)}
             prev = previous.get("reading") or {}
@@ -367,6 +378,12 @@ class Reader:
             if cols:  # the values of the columns the previous answer used: "Texas" is one of them
                 state["previous_answer"]["values_of"] = {c: [str(v) for v in self.values[c][:20]] for c in dict.fromkeys(cols)}
         r = await client.system_one(state, self.questions(q, previous), model=os.environ.get("JEV_MODEL") or None)
+        out = self._probs(r)
+        out.setdefault("accepts_offer", {"true": 0.0})
+        return out
+
+    @staticmethod
+    def _probs(r) -> dict:
         out = {k: dict(r.answers[k].probabilities) for k in ("kind", "measure", "by", "period")}
         for k in ("asks_where", "asks_change", "accepts_offer"):
             if k in r.answers:
@@ -430,7 +447,7 @@ class Reader:
             got = self._followed(q, probs, cut, previous, offer_probs)
             if got is not None:
                 return got
-        probs = {k: v for k, v in probs.items() if k not in ("change", "accepts_offer")}
+        probs = {k: v for k, v in probs.items() if k not in ("change", "accepts_offer", "follow")}
         where = float((probs.get("asks_where") or {}).get("true", 0.0))
         change = (probs.get("asks_change") or {}).get("true")  # None: not asked (an older contract's answers)
         probs = {k: v for k, v in probs.items() if k not in ("asks_where", "asks_change")}
@@ -515,7 +532,8 @@ class Reader:
             return Reading(q, kind="follow_up", why="a follow-up to an answer the planner gave (no reading to change)")
         r = Reading(q, kind=prev["kind"], measure=prev["measure"], by=prev["by"], period=prev["period"],
                     filters=dict(prev.get("filters") or {}), via=f"follow-up ({change})")
-        top = {k: max(v.items(), key=lambda x: x[1]) for k, v in probs.items() if k in ("measure", "by", "period")}
+        follow = probs.get("follow") or probs  # read with the previous answer: what a change names
+        top = {k: max(v.items(), key=lambda x: x[1]) for k, v in follow.items() if k in ("measure", "by", "period")}
         used = [p]
         if change == "value":
             named = self.named(q, prefer=next(iter(r.filters), r.by if r.by != NONE else None), names=self.names_of(r.measure, None))
@@ -610,8 +628,8 @@ def months(period: str, latest: str) -> list[str]:
         return [_month(latest, 1), latest]
     if period == "vs_year_ago":
         return [_month(latest, 12), latest]
-    if period == "trend_12m":
-        return [_month(latest, i) for i in range(11, -1, -1)]
+    if period == "trend_12m":  # thirteen months: the last twelve and the same month a year earlier, for year over year
+        return [_month(latest, i) for i in range(12, -1, -1)]
     if period == "year_to_date":
         return [f"{latest[:4]}-{m:02d}" for m in range(1, int(latest[5:7]) + 1)]
     if period == "all":
