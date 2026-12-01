@@ -55,6 +55,7 @@ from .bilayer import BILayer, LayerError, parse_ref, snake
 
 _AGG = {"sum": "SUM({})", "avg": "AVG({})", "min": "MIN({})", "max": "MAX({})", "count": "COUNT({})",
         "count_distinct": "COUNT(DISTINCT {})", "median": "MEDIAN({})"}
+_VALUES = re.compile(r"\{values:('(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_ ]*)\[([^\]]+)\]\}")
 _COL = re.compile(r"\{('(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_ ]*)\[([^\]]+)\]\}")
 _REF = re.compile(r"\{(?:\$([A-Za-z0-9_]+)|\??([a-z0-9_]+))\}")
 _TIME_TYPES = {"dateTime", "date"}
@@ -91,6 +92,7 @@ class _Model:
         self.result: dict[str, dict] = {}      # capture key -> conversion.yaml entry
         self.params: dict[str, dict] = {}
         self.bases: dict[str, str] = {}        # a filter metric's base SQL -> its hidden metric
+        self.computed: dict[str, dict] = {}    # parameter -> how biontiq computes it per question
 
     # ------------------------------------------------------------ datasets and relationships
 
@@ -230,16 +232,23 @@ class _Model:
         expr, reads = self.sql(m["expr"]) if m.get("expr") not in (None, "*") else ("*", set())
         if reads - {home["name"]}:
             raise Skip("the aggregated expression reads another table (RELATED)")
+        if m["agg"] == "selected":
+            raise Skip("the value of a column in the question's cell: a parameter biontiq binds, not a metric")
+        if m["agg"] not in _AGG:
+            raise Skip(f"the aggregate {m['agg']}, which has no ontiq form")
         sql = _AGG[m["agg"]].format(expr)
-        conds = [self.sql(f) for f in m.get("filter") or []]
-        own = [c for c, r in conds if not r - {home["name"]}]
-        other = [c for c, r in conds if r - {home["name"]}]
+        params: list[dict] = []
+        conds = [self.sql(self.cell_values(f, params)) for f in m.get("filter") or []]
+        own = [c for c, r in conds if not r - {home["name"]} and "PARAM(" not in c]
+        other = [c for c, r in conds if r - {home["name"]} or "PARAM(" in c]  # a PARAM lives in a filter metric
         if own:
             sql += " FILTER (WHERE " + " AND ".join(own) + ")"
         if other:  # a condition on a dimension: an ONTIQ filter metric over the aggregate as a hidden base
             if m.get("time"):
                 raise Skip("a period shift together with a filter on another table")
             filt = {"filter": {"base": self.base(key, home["name"], sql, expr == "*"), "where": " AND ".join(other)}}
+            if params:
+                filt["params"] = params
             doc["expression"] = {"sql": sql}  # ontiq's K1427 fix replaces it with the portable expansion
             if not m.get("context"):
                 doc["nonportable_extensions"] = _ext(filt)
@@ -249,7 +258,10 @@ class _Model:
             self.metrics[name] = {"name": name, "description": f"{key} before its filter removal",
                                   "expression": {"sql": sql}, "nonportable_extensions": _ext(filt)}
             dims, keep = self.removed(m["context"])
-            doc["nonportable_extensions"] = _ext({"lod": {"type": "exclude", "dimensions": dims, "base": name}})
+            lod = {"lod": {"type": "exclude", "dimensions": dims, "base": name}}
+            if params:  # declared where the query binds them too: ontiq binds requested metrics' own parameters
+                lod["params"] = params
+            doc["nonportable_extensions"] = _ext(lod)
             doc["_removal"] = {"keep": keep, "dimensions": dims}
             return
         doc["expression"] = {"sql": sql}
@@ -264,6 +276,36 @@ class _Model:
             dims, keep = self.removed(m["context"])
             doc["nonportable_extensions"] = _ext({"lod": {"type": "exclude", "dimensions": dims}})
             doc["_removal"] = {"keep": keep, "dimensions": dims}
+
+    def cell_values(self, f: str, params: list[dict]) -> str:
+        """A captured filter's values computed per question, as ontiq parameters biontiq binds: the values of a
+        list ({values:T[C]}, a set) and the account a cell holds (a `selected` part, one value, BLANK as 0).
+        Any other value computed for the cell has no ontiq form."""
+        def declare(name: str, kind: str, table: str, column: str, multiple: bool) -> str:
+            typ = {"int64": "int", "double": "float", "decimal": "float"}.get(
+                (self.layer.tables[table].get("columns") or {}).get(column, {}).get("type"), "string")
+            zero = "" if typ == "string" else 0
+            if name not in {p["name"] for p in params}:
+                params.append({"name": name, "type": typ, **({"multiple": True} if multiple else {}),
+                               "default": [zero] if multiple else zero})
+            self.computed[name] = {"kind": kind, "table": table, "column": column}
+            return f"(PARAM('{name}'))" if multiple else f"PARAM('{name}')"  # a set is the whole IN list
+
+        def values(m: re.Match) -> str:
+            t, c = _unquote(m.group(1)), m.group(2)
+            return declare(f"list_{snake(t)}_{snake(c)}", "values", t, c, True)
+
+        def picked(m: re.Match) -> str:
+            part = self.layer.metrics.get(m.group(1)) or {}
+            if part.get("agg") != "selected":
+                raise Skip("compares rows with a value computed for the question's cell, which ontiq has no form for")
+            t, c, _ = parse_ref(part["expr"].strip("{}"))
+            return declare(f"selected_{snake(t)}_{snake(c)}", "selected", t, c, False)
+        f = _VALUES.sub(values, f)
+        f = re.sub(r"coalesce\(\{@([a-z0-9_]+)\}, (?:0|'')\)", picked, f)
+        if "{@" in f:
+            raise Skip("compares rows with a value computed for the question's cell, which ontiq has no form for")
+        return f
 
     def base(self, key: str, home: str, sql: str, rows: bool) -> str:
         """The hidden plain metric a filter metric filters; one per distinct aggregate."""
@@ -412,6 +454,7 @@ class _Model:
                 "parameters": {p: {"default_assumed": (self.layer.spec["parameters"][p].get("default") is None)} | d
                                for p, d in self.params.items()},
                 "removals": {n: d["_removal"] for n, d in self.metrics.items() if "_removal" in d},
+                "computed": self.computed,
                 "notes": self.notes}
 
 
@@ -439,6 +482,10 @@ def _unique(name: str, used: set[str]) -> str:
         out, i = f"{name}_{i}", i + 1
     used.add(out)
     return out
+
+
+def _unquote(t: str) -> str:
+    return t[1:-1].replace("''", "'") if t.startswith("'") else t
 
 
 def _unqualify(sql: str, dataset: str) -> str:

@@ -315,3 +315,23 @@ def test_power_bi_behaviour_ontiq_applies_is_a_footnote_in_the_models_words(shop
     foot = kit.measure(["net_sales_ytd"], ["Store[Type]", "Calendar[Date]:month"])[3]
     assert "The periods of Calendar[Date] come from every period in the result: a Store[Type] with no rows in a " \
            "period shows the window values there" in foot
+
+
+@needs_ontiq
+def test_parallel_questions_run_on_several_sessions_and_answer_alike(shop):
+    from concurrent.futures import ThreadPoolExecutor
+
+    folder, layer = shop
+    wh = Warehouse("local", str(folder / "pilot.duckdb"))
+    kit = BIToolkit(layer, wh)
+    kit.engine = OntiqEngine(folder, layer, wh, ONTIQ)
+    asks = [(["net_sales"], ["Store[Type]"]), (["external"], []), (["share"], ["Store[Type]"]),
+            (["discounted"], []), (["net_sales_pm"], ["Calendar[Date]:month"])] * 3
+    one = [kit.measure(m, by) for m, by in asks]
+    with ThreadPoolExecutor(8) as pool:
+        many = list(pool.map(lambda a: kit.measure(*a), asks))
+    for (m, _), x, y in zip(asks, one, many):  # DuckDB adds floats in parallel: the last digit may differ
+        assert _cells(*y[:2], m) == pytest.approx(_cells(*x[:2], m), rel=1e-9)
+    assert sum(s.proc is not None for s in kit.engine._sessions) > 1  # the pool ran them side by side
+    kit.engine.close()
+    assert all(s.proc is None for s in kit.engine._sessions)

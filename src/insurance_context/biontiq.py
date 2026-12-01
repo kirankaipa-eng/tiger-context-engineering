@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import queue
 import subprocess
 import threading
 from itertools import pairwise
@@ -40,9 +41,14 @@ class OntiqEngine:
         doc = yaml.safe_load(model.read_text(encoding="utf-8"))
         self.declares, self.windowed, self.reach = _declared_params(doc), _windowed(doc), _reach(doc)
         self.removals = self.conv.get("removals") or {}  # metric -> {keep: none | filters, dimensions}
+        self.computed = self.conv.get("computed") or {}  # parameter -> {kind: values | selected, table, column}
+        self.wh = warehouse
         self.cmd = [binary or os.environ.get("ONTIQ_BIN") or "ontiq", "serve", "--stdio", "--model", str(model), *_data_args(warehouse)]
-        self._proc: subprocess.Popen | None = None
-        self._lock = threading.Lock()
+        # a pool of `ontiq serve` sessions (ONTIQ_SESSIONS, default 4): the analyst's steps run in parallel
+        self._sessions = [_Session() for _ in range(max(1, int(os.environ.get("ONTIQ_SESSIONS", "4"))))]
+        self._free: queue.Queue = queue.LifoQueue()  # the last used first: its process is warm
+        for x in reversed(self._sessions):
+            self._free.put(x)
 
     # ------------------------------------------------------------ what ontiq can answer
 
@@ -82,6 +88,17 @@ class OntiqEngine:
             t, c, g = parse_ref(d)
             req["dimensions"].append({"field": self.field(t, c)} | ({"grain": g} if g else {}) | {"alias": f"d{i}"})
         context, result, rows, time_range = [], [], [], None
+        declared = set().union(*(self.declares.get(r["metric"], set()) for r in req["metrics"]))
+        computed = {p: c for p, c in self.computed.items() if p in declared}
+        listed = {c["table"] for c in computed.values() if c["kind"] == "values"}
+        for d in by:
+            t = parse_ref(d)[0]
+            if t in listed:
+                raise LayerError(f"a measure asked reads the list in {t}: filter by {d} instead of grouping by it")
+            if any(c["kind"] == "selected" and c["table"] == t for c in computed.values()):
+                raise LayerError(f"a measure asked leaves out the {t} in the cell, so each {d} has its own answer: "
+                                 f"ask for one {t} at a time (filter by it), or without the {t}")
+        asked, where = where, {d: v for d, v in where.items() if parse_ref(d)[0] not in listed}  # spent on the list
         # A filter on a field a requested metric removes as ALL does goes to ontiq's row filter, which an exclude
         # level of detail ignores (as DAX drops it); every other goes to the context filter, which it keeps
         # (ALLSELECTED). A field removed both ways by the metrics asked together cannot be both.
@@ -140,9 +157,9 @@ class OntiqEngine:
             o["order_by"] = [{"key": key, "desc": not ascending}]
         if top is not None:
             o["limit"] = int(top)
-        declared = set().union(*(self.declares.get(r["metric"], set()) for r in req["metrics"]))
         names = {p: (self.conv.get("parameters") or {}).get(p, {}).get("name", p) for p in params or {}}
         bound = {names[p]: v for p, v in (params or {}).items() if names[p] in declared}
+        bound |= {p: self.cell_value(c, asked) for p, c in computed.items()}
         if bound:
             o["params"] = bound
         if o:
@@ -160,6 +177,25 @@ class OntiqEngine:
                 choices = f" (one of {', '.join(map(str, d['allowed']))})" if d.get("allowed") else ""
                 raise LayerError(f"the measure reads {label}, which the report gives no default: pass "
                                  f"params={{'{p}': <a value{choices}>}}")
+
+    def cell_value(self, c: dict, where: dict):
+        """A computed parameter's value for this question, read from the warehouse: the list's values under the
+        question's filters on its table, or the one value of a column the question's filters leave (else 0 or
+        "", DAX's BLANK in a comparison)."""
+        from .bilayer import _condition, _ident
+        t, col_ = c["table"], c["column"]
+        conds = [_condition(f"v.{_ident(self.layer._phys(*parse_ref(d)[:2]))}", v)
+                 for d, v in where.items() if parse_ref(d)[0] == t and not parse_ref(d)[2]]
+        sql = (f"SELECT DISTINCT v.{_ident(self.layer._phys(t, col_))} FROM {self.layer._relation(t)} v"
+               + (f" WHERE {' AND '.join(conds)}" if conds else "") + " ORDER BY 1")
+        got = [r[0] for r in self.wh.query(sql, limit=10001)[1] if r[0] is not None]
+        if c["kind"] == "values":
+            if not got:
+                raise LayerError(f"no {t}[{col_}] is left under the question's filters, so the list a measure reads "
+                                 "is empty (Power BI shows blank)")
+            return got
+        zero = "" if isinstance(got[0] if got else 0, str) else 0
+        return got[0] if len(got) == 1 else zero
 
     def said(self, message: str) -> str:
         """An ontiq message in the model's own words: `dataset.field` as Table[Column], a metric as its label."""
@@ -230,31 +266,57 @@ class OntiqEngine:
         return cols, rows, json.dumps(req), foot + notes
 
     def send(self, req: dict) -> dict:
+        """One request on a free session of the pool, waiting for one when all are busy."""
         line = json.dumps({"command": "run", "request": req}) + "\n"
-        with self._lock:
+        session = self._free.get()
+        try:
             for attempt in (1, 2):  # a session that died is started again, once
-                if self._proc is None or self._proc.poll() is not None:
-                    self._proc = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                                  stderr=subprocess.DEVNULL, text=True)
+                session.start(self.cmd)
                 try:
-                    self._proc.stdin.write(line)
-                    self._proc.stdin.flush()
-                    out = self._proc.stdout.readline()
+                    session.proc.stdin.write(line)
+                    session.proc.stdin.flush()
+                    out = session.proc.stdout.readline()
                     if out:
                         return json.loads(out)
                 except (BrokenPipeError, OSError):
                     pass
-                self._proc = None
+                if session.proc and session.proc.poll() is None:  # it stopped answering: not left running
+                    session.proc.kill()
+                session.proc = None
                 if attempt == 2:
                     raise LayerError("ontiq stopped answering")
-        raise AssertionError("unreachable")
+            raise AssertionError("unreachable")
+        finally:
+            self._free.put(session)
+
+    def warm(self) -> None:
+        """Starts one session in the background, so the first question does not wait for ontiq to load the model."""
+        threading.Thread(target=self._sessions[0].start, args=(self.cmd,), daemon=True).start()
 
     def close(self) -> None:
+        for x in self._sessions:
+            x.stop()
+
+
+class _Session:
+    """One `ontiq serve --stdio` process, started on first use and again if it died."""
+
+    def __init__(self):
+        self.proc: subprocess.Popen | None = None
+        self._lock = threading.Lock()
+
+    def start(self, cmd: list[str]) -> None:
         with self._lock:
-            if self._proc and self._proc.poll() is None:
-                self._proc.stdin.close()
-                self._proc.wait(timeout=5)
-            self._proc = None
+            if self.proc is None or self.proc.poll() is not None:
+                self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                             stderr=subprocess.DEVNULL, text=True)
+
+    def stop(self) -> None:
+        with self._lock:
+            if self.proc and self.proc.poll() is None:
+                self.proc.stdin.close()
+                self.proc.wait(timeout=5)
+            self.proc = None
 
 
 def engine_from_env(folder: str | Path, layer: BILayer, warehouse) -> OntiqEngine | None:
@@ -264,7 +326,9 @@ def engine_from_env(folder: str | Path, layer: BILayer, warehouse) -> OntiqEngin
     binary = os.environ.get("ONTIQ_BIN")
     if not binary or not Path(binary).exists():
         raise LayerError("ENGINE=ontiq: set ONTIQ_BIN to the ontiq binary")
-    return OntiqEngine(folder, layer, warehouse, binary)
+    engine = OntiqEngine(folder, layer, warehouse, binary)
+    engine.warm()
+    return engine
 
 
 # ------------------------------------------------------------------ helpers
