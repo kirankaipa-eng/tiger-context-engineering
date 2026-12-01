@@ -20,6 +20,7 @@ export default function PbiMetric() {
       <Crumbs items={[{ label: "Metrics", href: "/pbi/metrics" }, { label: m.label }]} />
       <div className="flex flex-wrap items-center gap-3">
         <h1 className="text-2xl font-semibold">{m.label}</h1>
+        {m.power_bi_label && m.power_bi_label !== m.label && <span className="text-sm text-[var(--d-muted)]">Power BI: {m.power_bi_label}</span>}
         {m.status === "captured" ? <Pill tone="ok">captured</Pill> : m.status === "presentation" ? <Pill>display-only</Pill> : <Pill tone="warn">not captured · {m.gap}</Pill>}
         {m.status === "captured" && <Link href={`/pbi/drill?metric=${m.key}`} className="ml-auto rounded-md bg-accent px-4 py-2 text-sm font-medium text-white hover:bg-accent-ink">Drill into it</Link>}
       </div>

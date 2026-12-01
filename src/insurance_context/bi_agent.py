@@ -356,6 +356,9 @@ class BIToolkit:
                 if not isinstance(v, str) or v in known:
                     got.append(v)
                     continue
+                if re.fullmatch(r"-?\d+(\.\d+)?", v.strip()) and (n := float(v) if "." in v else int(v)) in known:
+                    got.append(n)  # "2025" for a year the data holds as 2025: the same value, written as text
+                    continue
                 hit = _match_value(v, known)
                 if hit is None:  # a word of a longer label ("online" -> "Online Store"), when only one has it
                     words = [k for k in known if isinstance(k, str) and v.lower() in k.lower().split()]

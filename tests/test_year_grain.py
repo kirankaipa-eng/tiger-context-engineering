@@ -105,3 +105,17 @@ def test_the_index_title_reads_the_column_as_words_and_says_the_total_book_once(
     idx = ac.index_block([("Large Group", 100.0), ("Mid-Market", 99.0)], "MarketSegmentCode", 100.0, "the total book",
                          "number", None)
     assert idx["title"] == "Every market segment code sits close to the total book level"
+
+
+def test_where_reads_the_geography_of_the_people_covered_before_a_providers():
+    from insurance_context.bijev import geography
+    cols = ["Dim_Provider[ProviderState]", "Dim_GroupSection[StateName]", "Dim_Account[StateName]"]
+    assert geography(cols) == "Dim_Account[StateName]"
+    assert geography(["Member[State]", "Provider[State]"]) == "Member[State]"
+
+
+def test_the_planner_card_reads_the_last_compute_not_a_refused_first_try():
+    from insurance_context.analyst import last_compute
+    first, second = [{"metrics": ["a"], "by": ["Bridge_Date[AsOfMonthEndDate"]}], [{"metrics": ["a"], "by": []}]
+    assert last_compute([("compute", {"steps": first}), ("explain", {}), ("compute", {"steps": second})]) == second
+    assert last_compute([("explain", {})]) == []

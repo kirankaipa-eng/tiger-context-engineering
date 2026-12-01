@@ -653,6 +653,7 @@ export default function AskPage() {
   const look = useLook();
   const model = pbiModels.find((m) => m.id === pbiModel);
   const [metrics, setMetrics] = useState<PbiMetric[]>([]);
+  const [headline, setHeadline] = useState<string[]>([]);
   const [cols, setCols] = useState<{ dates: string[]; types: Record<string, string> }>({ dates: [], types: {} });
   const [session, setSession] = useState(newSession);
   const [input, setInput] = useState("");
@@ -671,6 +672,7 @@ export default function AskPage() {
     if (!pbiModel) return;
     Promise.all([pbi.metrics(pbiModel), pbi.tables(pbiModel)]).then(([r, t]) => {
       setMetrics(r.metrics.filter((m) => m.status === "captured"));
+      setHeadline(r.headline ?? []);
       setCols(columnTypes(t.tables));
     }).catch(() => {});
   }, [pbiModel]);
@@ -678,11 +680,13 @@ export default function AskPage() {
   const starters = useMemo(() => {
     // a rate or a per-member figure reads as the business's pulse; a raw count (member months) seldom does
     const pulse = (m: { label: string }) => (/pmpm|per |ratio|rate/i.test(m.label) ? 0 : 1);
+    // the model's main measures first (the broadest PMPM: medical, made of inpatient, outpatient and professional)
+    const rank = (m: { key: string }) => (headline.includes(m.key) ? headline.indexOf(m.key) : headline.length + 1);
     const plain = metrics.filter((m) => !m.needs?.by?.length && !Object.keys(m.needs?.params ?? {}).length)
-      .sort((a, b) => pulse(a) - pulse(b)).slice(0, 2);
+      .sort((a, b) => rank(a) - rank(b) || pulse(a) - pulse(b) || a.label.length - b.label.length).slice(0, 2);
     return plain.length ? [`Where is ${plain[0].label} highest, and how has it moved?`, `Why did ${plain[0].label} change last month?`,
       ...(plain[1] ? [`What is ${plain[1].label} made of?`] : [])] : [];
-  }, [metrics]);
+  }, [metrics, headline]);
 
   const update = (id: string, change: (t: Turn) => Partial<Turn>) => setTurns((ts) => ts.map((t) => (t.id === id ? { ...t, ...change(t) } : t)));
   const ask = async (text: string) => {
@@ -736,7 +740,8 @@ export default function AskPage() {
           e.total_before > 0 ? `${((e.total_after / e.total_before - 1) * 100).toFixed(1)}%` : n2(e.total_after - e.total_before)]) } });
       // no computation of a measure (it ran an analysis, or computed nothing): the measures the question names,
       // or on a follow-up the conversation's own, drawn straight from the measures and said so
-      const named = metrics.filter((m) => message.toLowerCase().includes(m.label.toLowerCase())).map((m) => m.key);
+      const said = message.toLowerCase(); // a measure named by what people call it, or by its Power BI name
+      const named = metrics.filter((m) => [m.label, m.power_bi_label].some((n) => n && said.includes(n.toLowerCase()))).map((m) => m.key);
       const earlier = [...turns].reverse().map((t) => t.measure ?? t.views.find((v) => v.metrics.length && !v.table)?.metrics.slice(0, 1)).find((m) => m?.length) ?? [];
       // an analysis about no measure in particular ("do women prefer PowerApps?") is drawn from the model's main one
       const main = metrics.find((m) => !m.needs?.by?.length && !Object.keys(m.needs?.params ?? {}).length)?.key;

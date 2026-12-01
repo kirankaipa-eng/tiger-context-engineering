@@ -22,7 +22,7 @@ export default function PbiMetrics() {
   useEffect(() => { if (pbiModel) pbi.metrics(pbiModel).then((r) => setMetrics(r.metrics)).catch((e) => setError(e.message)); }, [pbiModel, version]);
   const counts = useMemo(() => Object.fromEntries(TABS.map((t) => [t.id, (metrics ?? []).filter((m) => t.id === "all" || m.status === t.id).length])), [metrics]);
   const rows = useMemo(() => (metrics ?? []).filter((m) => (tab === "all" || m.status === tab)
-    && (!q || `${m.key} ${m.label} ${m.definition ?? ""} ${m.why ?? ""}`.toLowerCase().includes(q.toLowerCase()))), [metrics, tab, q]);
+    && (!q || `${m.key} ${m.label} ${m.power_bi_label ?? ""} ${m.definition ?? ""} ${m.why ?? ""}`.toLowerCase().includes(q.toLowerCase()))), [metrics, tab, q]);
 
   if (error) return <div className="p-6"><ErrorNote error={error} /></div>;
   if (!metrics) return <div className="p-6"><Loading /></div>;

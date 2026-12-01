@@ -91,6 +91,13 @@ class Step(TypedDict, total=False):
     show: bool
 
 
+def last_compute(steps: list[tuple[str, dict]]) -> list[dict]:
+    """The steps of the planner's last compute call: a first try it corrected (a column mistyped, a value refused) is
+    not what it answered from."""
+    calls = [given.get("steps", []) for name, given in steps if name == "compute" and given.get("steps")]
+    return calls[-1] if calls else []
+
+
 class Analyst:
     def __init__(self, kit, folder=None):
         self.kit, self.layer = kit, kit.layer
@@ -197,7 +204,19 @@ class Analyst:
                 out.setdefault(col, []).append(k)
         return out
 
+    def heads(self) -> list[tuple[str, dict]]:
+        """The PMPMs that break into parts, the broadest first (most parts, then the shortest key): medical PMPM, made
+        of inpatient, outpatient and professional, before a channel of pharmacy."""
+        if getattr(self, "_heads", None) is None:
+            got = [(k, p) for k in self.layer.captured()
+                   if (p := insurance.plan(self.catalog, k)) and p["head"]["pmpm"] == k]
+            self._heads = sorted(got, key=lambda kp: (-len(kp[1]["parts"]), len(kp[0]), kp[0]))
+        return self._heads
+
     def headline(self) -> list[str]:
+        """The model's main measure: the broadest PMPM with parts, else a total PMPM, else any."""
+        if heads := self.heads():
+            return [heads[0][0]]
         keys = [k for k in self.layer.captured() if re.search(r"pmpm", k)] or list(self.layer.captured())
         return sorted(keys, key=lambda k: ("total" not in k, k))[:1]
 
@@ -238,11 +257,10 @@ class Analyst:
     def catalog_text(self) -> str:
         lines = ["Measures (role:key \"label\"; a measure's versions on one line):", self.catalog.context()]
         parts = []
-        for k in self.layer.captured():
-            if (p := insurance.plan(self.catalog, k)) and p["head"]["pmpm"] == k:
-                bits = [f"{x['pmpm']}" + (f" ({x['util']} × {x['cost']})" if x.get("util") and x.get("cost") else "")
-                        for x in p["parts"]]
-                parts.append(f"- {k} breaks into {' + '.join(bits)}")
+        for k, p in self.heads():
+            bits = [f"{x['pmpm']}" + (f" ({x['util']} × {x['cost']})" if x.get("util") and x.get("cost") else "")
+                    for x in p["parts"]]
+            parts.append(f"- {k} breaks into {' + '.join(bits)}")
         if parts:
             lines += ["", "Parts of each PMPM (by service category; utilization × unit cost):", *parts]
         return "\n".join(lines)
@@ -564,7 +582,7 @@ class _Fast:
         a = self.a
         await asyncio.to_thread(a._ready.wait, 30)
         steps = [(name, given or {}) for _, name, given, _ in t["steps"]]
-        shown = [s for name, given in steps if name == "compute" for s in given.get("steps", [])]
+        shown = last_compute(steps)
         used = {str(k).split(":")[-1] for s in shown for k in s.get("metrics") or []}
 
         def base(k: str) -> str:  # a prior-year or month-ago variant reads as its measure
@@ -771,7 +789,7 @@ def install(kit, folder=None):
                 finally:
                     if jev.folder is not None:  # what the next message may follow up on: this answer's reading and its offer
                         from .bijev import offer_of, reading_of_steps
-                        shown = [s for _, name, given, _ in t["steps"] if name == "compute" for s in (given or {}).get("steps", [])]
+                        shown = last_compute([(name, given or {}) for _, name, given, _ in t["steps"]])
                         jev.memory[session_id] = {"question": message, "offer": offer_of(t["answer"]),
                                                   "reading": reading.plain() if reading is not None and reading.decided
                                                   else reading_of_steps(shown, a._latest)}

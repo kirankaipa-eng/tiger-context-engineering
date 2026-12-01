@@ -61,7 +61,7 @@ CHANGES = {  # what a follow-up changes in the previous answer
 }
 NONE = "none"
 PAIR = 0.95  # rank and movement together at least this: "where is it highest, and how has it moved"
-_GEOGRAPHY = re.compile(r"\[(State|Region|Geography|Territory|Market)\]$", re.I)
+_GEOGRAPHY = re.compile(r"\[(State|StateName|State Name|Member State|Region|Geography|Territory|Market)\]$", re.I)
 CUTS = [round(0.6 + 0.05 * i, 2) for i in range(8)]  # 0.6 .. 0.95
 KIND_MIN = 0.8  # a question of two kinds ("where is it highest, and how has it moved") falls back
 MAX_OPTIONS = 250  # Jev's limit per Choice is 255
@@ -109,7 +109,10 @@ def copies(keys) -> set[str]:
 def geography(columns) -> str | None:
     """The column "where" asks about: a member's state (or region) before a provider's."""
     hits = [c for c in columns if _GEOGRAPHY.search(c)]
-    return next((c for c in hits if c.lower().startswith("member")), hits[0] if hits else None)
+    for who in ("member", "dim_member", "account", "dim_account", "group", "dim_group"):  # the people covered, then the employer
+        if hit := next((c for c in hits if c.lower().startswith(who)), None):
+            return hit
+    return next((c for c in hits if "provider" not in c.lower()), hits[0] if hits else None)
 
 
 def capture_hash(folder: Path) -> str:
@@ -133,7 +136,9 @@ def skeleton(analyst) -> dict:
     layer = analyst.layer
     shown = {k for k, m in layer.metrics.items() if m.get("status") == "captured" and not m.get("hidden")}
     copy = copies(shown)
-    measures = {k: {"label": layer.metrics[k].get("label", k), "definition": describe(layer, k)[:300]}
+    from .binames import name_of  # the name people use (names.yaml), so options and checks read as questions do
+    measures = {k: {"label": name_of(layer.metrics[k], k), "power_bi_name": layer.metrics[k].get("label", k),
+                    "definition": describe(layer, k)[:300]}
                 for k in sorted(shown)
                 if k not in copy and not _RETIRED.search(k) and not _TIME_VARIANT.search(k) and not _SEGMENT.search(k)
                 and askable(layer, k)}
@@ -150,8 +155,8 @@ def skeleton(analyst) -> dict:
 
 DESCRIBE = ("You write option descriptions for a classifier that maps a health plan analyst's question to a Power BI "
             "measure or column. For each item write one line (max 25 words): what it means in plain business terms, "
-            "then 'Also called:' and the words and phrases people use for it (synonyms, abbreviations, question words "
-            "such as 'where' for a geography). Never invent data. Return only a JSON object {key: description} with "
+            "then 'Also called:' and the words and phrases people use for it (its label, its power_bi_name when it differs, "
+            "synonyms, abbreviations, question words such as 'where' for a geography). Never invent data. Return only a JSON object {key: description} with "
             "exactly the keys given.")
 
 

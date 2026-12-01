@@ -16,7 +16,7 @@ export type Overview = {
 };
 export type Needs = { by: string[]; params: Record<string, { label?: string; min?: number; max?: number; default?: number | null }> };
 export type PbiMetric = {
-  key: string; label: string; status: "captured" | "presentation" | "not_captured"; table?: string | null;
+  key: string; label: string; power_bi_label?: string; status: "captured" | "presentation" | "not_captured"; table?: string | null;
   why?: string | null; gap?: string | null; dax?: string | null; definition?: string; needs?: Needs;
   shown_by?: string[]; value?: string | null;
 };
@@ -55,7 +55,7 @@ export const pbi = {
   health: () => call<{ ok: boolean; mode?: string; llm?: boolean; models?: string[] }>("/api/health"),
   models: () => call<{ models: PbiModel[]; llm: boolean }>("/api/pbi/models"),
   overview: (id: string) => call<Overview>(`${m(id)}/overview`),
-  metrics: (id: string) => call<{ metrics: PbiMetric[] }>(`${m(id)}/metrics`),
+  metrics: (id: string) => call<{ metrics: PbiMetric[]; headline?: string[] }>(`${m(id)}/metrics`),
   metric: (id: string, key: string) => call<PbiMetricDetail>(`${m(id)}/metrics/${encodeURIComponent(key)}`),
   tables: (id: string) => call<{ tables: PbiTable[]; joins: Join[] }>(`${m(id)}/tables`),
   values: (id: string, column: string) => call<{ column: string; values: unknown[]; more: boolean }>(`${m(id)}/values?column=${encodeURIComponent(column)}`),

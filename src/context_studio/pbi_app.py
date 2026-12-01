@@ -124,10 +124,11 @@ def list_models():
 
 @app.get("/api/pbi/{mid}/overview")
 def overview(mid: str):
+    from insurance_context.binames import name_of
     m = _model(mid)
     cov = coverage_data(m.layer.metrics)
     for g in cov["groups"]:
-        g["examples"] = [{"key": k, "label": m.layer.metrics[k].get("label", k)} for k in g["roots"][:5]]
+        g["examples"] = [{"key": k, "label": name_of(m.layer.metrics[k], k)} for k in g["roots"][:5]]
     tables = {t: len((info.get("columns") or {})) for t, info in m.layer.tables.items()}
     return {"id": m.id, "name": m.layer.model, "folder": str(m.folder), "warehouse": m.warehouse(),
             "data_error": m.data_error, "imported": m.layer.spec.get("imported"), "coverage": cov,
@@ -135,7 +136,9 @@ def overview(mid: str):
 
 
 def _row(m: Loaded, k: str, spec: dict) -> dict:
-    out = {"key": k, "label": spec.get("label", k), "status": spec.get("status"), "table": spec.get("table"),
+    from insurance_context.binames import name_of  # what people call it (names.yaml), else its Power BI name made readable
+    out = {"key": k, "label": name_of(spec, k), "power_bi_label": spec.get("label", k), "status": spec.get("status"),
+           "table": spec.get("table"),
            "why": spec.get("why"), "gap": spec.get("gap"), "dax": spec.get("dax")}
     if spec.get("status") == "captured":
         try:
@@ -151,7 +154,12 @@ def metric_list(mid: str):
     shows = _shown_by(m.layer)
     rows = [{**_row(m, k, spec), "shown_by": shows.get(k, []), "value": spec.get("value")}
             for k, spec in m.layer.metrics.items() if not spec.get("hidden")]
-    return {"metrics": rows}
+    contract = Path(m.folder) / "jev" / "contract.json"  # the model's main measures, broadest first, when Jev has them
+    try:
+        headline = json.loads(contract.read_text(encoding="utf-8")).get("headline", []) if contract.exists() else []
+    except ValueError:
+        headline = []
+    return {"metrics": rows, "headline": headline}
 
 
 @app.get("/api/pbi/{mid}/metrics/{key}")
