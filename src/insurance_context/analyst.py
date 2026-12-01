@@ -348,6 +348,26 @@ def trace(question: str, t: dict) -> str:
     return "\n".join(lines)
 
 
+WRITER = """You are a senior health-plan analyst talking to a business leader. Write the answer the way you would say it
+across the table: the finding first, in your own words, grounded in the numbers below.
+
+- Use only numbers in the results. If a result is empty or refused, say plainly what that means for the question.
+- Two to four sentences. Open with the answer itself (who or what, how much, which month), not by restating the
+  question. Name the period in words (September 2026). Use at most three or four numbers, rounded as a reader would
+  say them (952, $1.2M, 14%), with units.
+- Add the one piece of interpretation a leader needs: the gap, the direction, the size of a change against its usual
+  swing, what is unusual or reassuring. Prefer a concrete comparison over an adjective.
+- Vary your sentences. Do not use stock phrases ("What stands out is", "That shows", "It is worth noting", "Overall"),
+  do not describe the chart or table, and never mention what is or is not shown, tools, steps, keys or SQL.
+- Close with one offer of a genuinely new next step that these results do not already answer, phrased as a question
+  that begins "Would you like", so a reply of "yes" can take it. One measure, one slice, one ask, in at most fourteen
+  words after "Would you like", naming the slice by its value: "Would you like what is driving Rx PMPM in Oklahoma?",
+  "Would you like how inpatient PMPM in Illinois has moved over the past year?", "Would you like Rx PMPM by plan in
+  Oklahoma?". Pick the slice that leads or moved most. Never offer what you just answered, a breakdown already
+  given, two things at once, or a vague "more detail".
+"""
+
+
 class _Fast:
     """The fast path: Jev's reading turned into the analyst's steps, the answer written by one LLM call."""
 
@@ -414,15 +434,9 @@ class _Fast:
     def write(self, message: str, r, results: list[str]) -> str:
         """The answer from the numbers, by one LLM call (ANALYST_ANSWER_MODEL, default gpt-5.4)."""
         from . import llm
-        rules = METHOD.split("How to answer:", 1)[1]
-        system = ("You are a health-plan analyst. Answer only from the results given; never state a number that is not "
-                  "in them. If a result is empty or refused, say what it says. Never remark on what is or is not shown. "
-                  "Always end with exactly one offer of one next step, as a question that begins 'Would you like', naming "
-                  "the measure and the slice (for example: Would you like what is driving Rx PMPM in Texas?): the user "
-                  "may answer it with just 'yes'.\nHow to answer:" + rules
-                  + "\n" + insurance.SAY + "\n\n" + self.a.facts())
         prompt = (f"Question: {message}\nRead as: {r.said(self.a.labels())}\n\nResults:\n\n" + "\n\n".join(results))
-        return llm.complete(prompt, system=system, model=os.environ.get("ANALYST_ANSWER_MODEL", "gpt-5.4"), timeout=120).strip()
+        return llm.complete(prompt, system=WRITER + "\n" + insurance.SAY + "\n\n" + self.a.facts(),
+                            model=os.environ.get("ANALYST_ANSWER_MODEL", "gpt-5.4"), timeout=120).strip()
 
 
 def install(kit, folder=None):

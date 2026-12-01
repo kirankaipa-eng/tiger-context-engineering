@@ -229,7 +229,11 @@ def test_yes_reads_the_offer_and_no_thanks_or_unsure_goes_to_the_planner(reader)
     assert r.decided and (r.kind, r.measure, r.filters) == ("why", "total_pmpm", {"Member[State]": ["IL"]})
     assert r.question == "yes" and r.via == "the offer accepted"
     assert not reader.decide("no thanks", with_change("decline", 0.96), previous=PREV).decided
-    assert "unsure what it asks" in reader.decide("hmm", with_change("value", 0.5), previous=PREV).why
+    unsure = reader.decide("what about last year?", with_change("value", 0.5, kind=("follow_up", 0.9)), previous=PREV)
+    assert not unsure.decided and "follow-up" in unsure.why  # unsure what it changes, and read alone a follow-up
+    alone = reader.decide("How has Rx PMPM moved over the last 12 months?", with_change("period", 0.59, kind=("movement", 0.99),
+                          measure=("rx_pmpm", 0.97), period=("trend_12m", 0.95)), previous=PREV)
+    assert alone.decided and (alone.kind, alone.measure, alone.period) == ("movement", "rx_pmpm", "trend_12m")
     assert "planner gave" in reader.decide("what about Texas?", with_change("value"), previous={**PREV, "reading": None}).why
     r = reader.decide("Which plan has the highest Rx PMPM?", with_change("new", 0.97, kind=("rank", 0.99),
                       measure=("rx_pmpm", 0.95), by=("Member[Plan]", 0.9)), previous=PREV)
@@ -263,3 +267,18 @@ def test_a_value_in_two_columns_goes_to_the_geography_or_is_left_out():
     r2 = Reader({**CONTRACT, "geography": None, "descriptions": {**CONTRACT["descriptions"], "columns": {"A[X]": "", "B[Y]": ""}}},
                 {"A[X]": ["Gold", "Silver"], "B[Y]": ["Gold", "Bronze"]})
     assert r2.named("for Gold") == {} and r2.named("for Gold", prefer="B[Y]") == {"B[Y]": ["Gold"]}
+
+
+
+def test_the_same_words_in_two_columns_go_to_the_geography():
+    vals = {"Member[State]": ["IL", "OK", "TX"], "Member[County]": ["Cook", "Oklahoma", "Harris"], "Member[Plan]": ["HMO", "PPO"]}
+    r = Reader({**CONTRACT, "descriptions": {**CONTRACT["descriptions"], "columns": {c: c for c in vals}}}, vals)
+    assert r.named("Rx PMPM by plan in Oklahoma") == {"Member[State]": ["OK"]}
+    assert r.named("Rx PMPM in Cook for PPO") == {"Member[County]": ["Cook"], "Member[Plan]": ["PPO"]}
+
+
+
+def test_a_follow_up_that_cannot_be_applied_is_read_on_its_own(reader):
+    p = with_change("value", 0.9, kind=("rank", 0.99), measure=("rx_pmpm", 0.95), by=("Member[State]", 0.9))
+    r = reader.decide("Which state has the highest Rx PMPM?", p, previous=PREV)  # "value", but no value named
+    assert r.decided and (r.kind, r.measure, r.by) == ("rank", "rx_pmpm", "Member[State]") and not r.via

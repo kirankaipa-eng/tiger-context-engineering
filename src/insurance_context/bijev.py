@@ -355,32 +355,35 @@ class Reader:
         return out
 
     def named(self, q: str, prefer: str | None = None) -> dict:
-        """Values the question names, matched against the columns' values in code: {column: [values]}. A value found
-        in several columns (OK: a member's state and a provider's) goes to the geography or to `prefer` (the column
-        the previous answer used); otherwise it is left out, as unclear."""
-        low, out = f" {q.lower()} ", {}
+        """Values the question names, matched against the columns' values in code: {column: [values]}. Words that
+        match in several columns ("Oklahoma": a member's state, a county of that name; "OK": a member's state and a
+        provider's) go to the geography or to `prefer` (the column the previous answer used); otherwise they are left
+        out, as unclear."""
+        low = f" {q.lower()} "
+        hits: dict[str, list[tuple[str, object]]] = {}  # the words matched -> [(column, value)]
         for col, vals in self.values.items():
-            hit = []
+            found = []
             for v in vals:
                 s = str(v)
                 if len(s) >= 2 and re.search(rf"(?<![a-z0-9]){re.escape(s.lower())}(?![a-z0-9])", low):
-                    hit.append(v)
+                    found.append((s.lower(), v))
             if col.endswith("[State]"):
-                hit += [code for name, code in STATES.items()
-                        if re.search(rf"(?<![a-z]){name}(?![a-z])", low) and code in map(str, vals)]
-            if hit and len(hit) < len(vals):
-                out[col] = list(dict.fromkeys(hit))
-        seen: dict[str, list[str]] = {}
-        for col, vs in out.items():
-            for v in vs:
-                seen.setdefault(str(v).lower(), []).append(col)
-        for v, cols in seen.items():
+                found += [(name, code) for name, code in STATES.items()
+                          if re.search(rf"(?<![a-z]){name}(?![a-z])", low) and code in map(str, vals)]
+            if found and len({v for _, v in found}) < len(vals):
+                for words, v in found:
+                    hits.setdefault(words, []).append((col, v))
+        out: dict[str, list] = {}
+        for words, where in hits.items():
+            cols = list(dict.fromkeys(c for c, _ in where))
             if len(cols) > 1:
                 keep = self.geography if self.geography in cols else prefer if prefer in cols else None
-                for c in cols:
-                    if c != keep:
-                        out[c] = [x for x in out[c] if str(x).lower() != v]
-        return {c: vs for c, vs in out.items() if vs}
+                where = [(c, v) for c, v in where if c == keep]
+            for c, v in where:
+                out.setdefault(c, [])
+                if v not in out[c]:
+                    out[c].append(v)
+        return out
 
     def decide(self, q: str, probs: dict, cut: float | None = None, previous: dict | None = None,
                offer_probs: dict | None = None) -> Reading:
@@ -443,10 +446,8 @@ class Reader:
             r.confidence = round(min(r.confidence, acc), 2) if r.decided else r.confidence
             return r
         change, p = max(probs["change"].items(), key=lambda x: x[1])
-        if change == "new" and p >= cut:
-            return None
-        if p < cut:
-            return Reading(q, kind="follow_up", why=f"unsure what it asks of the previous answer ({change} {p:.2f})")
+        if change == "new" or p < cut:  # a new question, or unsure what it changes: read it on its own (a follow-up read
+            return None                 # on its own is a follow-up, and falls back)
         if change == "decline":
             return Reading(q, kind="other", why="declines or closes: the planner replies")
         prev = previous.get("reading")
@@ -459,30 +460,26 @@ class Reader:
         if change == "value":
             named = self.named(q, prefer=next(iter(r.filters), r.by if r.by != NONE else None))
             if not named:
-                r.why = "names no value found in the data"
-                return r
+                return None  # the change cannot be applied: read it on its own
             r.filters = {c: v for c, v in r.filters.items() if c not in named} | named
             if r.by in named and r.kind in ("rank", "rank_movement"):
                 r.kind, r.by = "level", NONE  # "what about Texas" after a ranking of states: Texas's value
         elif change == "measure":
             (m, pm) = top["measure"]
             if pm < cut:
-                r.why = f"not sure which measure ({m} {pm:.2f})"
-                return r
+                return None  # the change cannot be applied: read it on its own
             r.measure, used = m, used + [pm]
         elif change == "period":
             (per, pp) = top["period"]
             if pp < cut or per == "all":
-                r.why = f"not sure which period ({per} {pp:.2f})"
-                return r
+                return None  # the change cannot be applied: read it on its own
             r.period, used = per, used + [pp]
             if r.kind in ("rank", "level") and per in ("vs_year_ago", "last_vs_prior_month", "trend_12m"):
                 r.kind = "rank_movement" if r.kind == "rank" else "movement"
         elif change == "breakdown":
             (b, pb) = top["by"]
             if pb < cut or b == NONE:
-                r.why = f"not sure what to break it down by ({b} {pb:.2f})"
-                return r
+                return None  # the change cannot be applied: read it on its own
             r.by, used = b, used + [pb]
         r.decided, r.confidence = True, round(min(used), 2)
         return r

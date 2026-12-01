@@ -111,10 +111,20 @@ one offer, "Would you like …?", which the user may answer "yes".
   - **A value:** named values come from code. A value that was the breakdown turns a ranking into that value's level.
   - **A measure, a period, a breakdown:** Jev's choice for it must clear the cut-off. A movement period turns a
     ranking into `rank_movement`.
-- **`decline`, an unsure change, or a follow-up to an answer with no reading:** goes to the planner.
+- **An unsure change, or a change that cannot be applied** (a "value" naming none, a measure below the cut-off): the
+  message is read on its own, as a new question. Read alone, a message that only makes sense as a follow-up is
+  `follow_up` and goes to the planner.
+- **`decline`, or a follow-up to an answer with no reading:** goes to the planner.
+
+**The answer writer** (`WRITER` in `analyst.py`) writes as an analyst talking to a leader: the finding first, two to
+four sentences, rounded numbers with units, one interpretation (the gap, the direction, a change against its usual
+swing), no stock phrases ("What stands out is") and no remarks on the chart. It closes with one offer of a new next
+step the results do not answer: one measure, one slice named by its value, at most fourteen words, never what was
+just shown.
 
 **A value that matches several columns** (OK: a member's state and a provider's) goes to the model's geography, else
-to the column the previous answer used. Otherwise it is left out as unclear.
+to the column the previous answer used. Otherwise it is left out as unclear. Matches are grouped by the words in the
+question, so "Oklahoma" (a state, and a county of that name) counts once.
 
 **Calibration:** follow-up checks, made from a ranking by the geography. Each takes one of: "what about `<value>`",
 "same for `<measure>`", "break that down by `<column>` instead", "yes please" to its offer, "no thanks". They keep their
