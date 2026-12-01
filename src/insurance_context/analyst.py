@@ -198,6 +198,10 @@ class Analyst:
             lines += ["", "Parts of each PMPM (by service category; utilization × unit cost):", *parts]
         return "\n".join(lines)
 
+    def labels(self) -> dict[str, str]:
+        """Measure key -> its Power BI label."""
+        return {k: m.get("label", k) for k, m in self.layer.metrics.items()}
+
     def facts(self) -> str:
         """This turn's facts: what the owner's scope applies, the latest month with data, today."""
         self._ready.wait(timeout=30)
@@ -344,6 +348,79 @@ def trace(question: str, t: dict) -> str:
     return "\n".join(lines)
 
 
+class _Fast:
+    """The fast path: Jev's reading turned into the analyst's steps, the answer written by one LLM call."""
+
+    AGENT = "jev"
+
+    def __init__(self, a: "Analyst", folder):
+        self.a, self.folder, self._loaded, self._reader = a, folder, None, None
+
+    def reader(self):
+        """The Jev reader, reloaded when the contract or the capture changes; None when off."""
+        if self.folder is None:
+            return None
+        from . import bijev
+        stamp = tuple(p.stat().st_mtime if p.exists() else 0
+                      for p in (Path(self.folder) / "jev" / "contract.json", Path(self.folder) / "capture.yaml"))
+        if stamp != self._loaded:
+            self._loaded, self._reader = stamp, bijev.Reader.load(self.folder, self.a)
+        return self._reader
+
+    def _ev(self, kind: str, data: dict) -> str:
+        return json.dumps({"type": kind, "data": data}, default=str) + "\n"
+
+    def _tool(self, name: str, args, summary: str | None = None) -> str:
+        return self._ev("agent_tool_call", {"agent_id": self.AGENT, "tool": name, "args": args,
+                                            "status": "started" if summary is None else "completed", "summary": summary or ""})
+
+    async def answer(self, message: str, r, t: dict):
+        from . import bijev
+        a = self.a
+        yield self._ev("agent_status", {"agent_id": self.AGENT, "status": "active", "detail": "Jev read the question"})
+        yield self._tool("jev", {"question": message})
+        yield self._tool("jev", {}, f"Read as {r.said(a.labels())} in {r.ms} ms")
+        p = bijev.plan(r, a.date_column(), a._latest)
+        results = []
+        if p["describe"]:
+            yield self._tool("describe", {"metric": p["describe"]})
+            got = await asyncio.to_thread(a.describe, p["describe"])
+            results.append(got)
+            t["steps"].append((time.monotonic() - t["start"], "describe", {"metric": p["describe"]}, got))
+            yield self._tool("describe", {}, got)
+        if p["steps"]:
+            yield self._tool("compute", {"steps": p["steps"]})
+            got = await asyncio.to_thread(a.compute, p["steps"])
+            results.append(got)
+            t["steps"].append((time.monotonic() - t["start"], "compute", {"steps": p["steps"]}, got))
+            yield self._tool("compute", {}, got)
+        if p["explain"]:
+            e = p["explain"]
+            yield self._tool("explain", e)
+            try:
+                got = await asyncio.wait_for(asyncio.to_thread(a.explain, e["metric"], e["period"], e["now"], e["before"],
+                                                               e["filters"]), EXPLAIN_SECONDS)
+            except TimeoutError:
+                got = "refused: the warehouse did not answer in time."
+            results.append(got)
+            t["steps"].append((time.monotonic() - t["start"], "explain", e, got))
+            yield self._tool("explain", {}, got)
+        text = await asyncio.to_thread(self.write, message, r, results)
+        t["answer"] = text
+        yield self._ev("chunk", {"text": text})
+        yield self._ev("result", {"type": "analysis", "answer": text})
+
+    def write(self, message: str, r, results: list[str]) -> str:
+        """The answer from the numbers, by one LLM call (ANALYST_ANSWER_MODEL, default gpt-5.4)."""
+        from . import llm
+        rules = METHOD.split("How to answer:", 1)[1]
+        system = ("You are a health-plan analyst. Answer only from the results given; never state a number that is not "
+                  "in them. If a result is empty or refused, say what it says.\nHow to answer:" + rules
+                  + "\n" + insurance.SAY + "\n\n" + self.a.facts())
+        prompt = (f"Question: {message}\nRead as: {r.said(self.a.labels())}\n\nResults:\n\n" + "\n\n".join(results))
+        return llm.complete(prompt, system=system, model=os.environ.get("ANALYST_ANSWER_MODEL", "gpt-5.4"), timeout=120).strip()
+
+
 def install(kit, folder=None):
     """(tools, system prompt, wrap), as the server builds the agent from them."""
     a = Analyst(kit, folder)
@@ -399,6 +476,8 @@ def install(kit, folder=None):
             return out
         return run
 
+    jev = _Fast(a, folder)  # ANALYST_PLANNER=jev: Jev decides the plan when it is sure (docs/powerbi/JEV_SPEC.md)
+
     def wrap(orch):
         inner, base = orch.stream, orch._system_prompt
         temp = os.environ.get("ANALYST_TEMPERATURE", "0")
@@ -411,6 +490,18 @@ def install(kit, folder=None):
             t = {"calls": 0, "start": time.monotonic(), "n": 0, "tools": [], "steps": [], "answer": ""}
             TURN.set(t)
             try:
+                if (reader := jev.reader()) is not None:
+                    reading = await reader.read(message)
+                    t["steps"].append((time.monotonic() - t["start"], "jev", {"question": message},
+                                       reading.said(a.labels()) if reading.decided else f"falls back: {reading.why}"))
+                    if reading.decided:
+                        try:
+                            async for line in jev.answer(message, reading, t):
+                                yield line
+                            return
+                        except Exception as exc:  # noqa: BLE001 - the planner answers instead, said in the log
+                            print(f"[jev] fast path failed, the planner answers: {type(exc).__name__}: {exc}",
+                                  file=sys.stderr, flush=True)
                 async for line in inner(message, session_id=session_id, system_prompt=f"{base}\n\n{await asyncio.to_thread(a.facts)}", **kw):
                     if '"type": "result"' in line[:40] or '"type": "error"' in line[:40]:
                         d = json.loads(line).get("data") or {}

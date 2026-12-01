@@ -1,0 +1,464 @@
+"""Jev decides, the LLM writes: the analyst's fast path (docs/powerbi/JEV_SPEC.md).
+
+    python -m insurance_context.bijev <capture dir> [--model gpt-5.4]     writes <capture>/jev/contract.json
+    reader = Reader.load(folder, analyst)                                 None when off, missing or stale
+    reading = await reader.read(question)                                 Jev's choices, the rules applied
+    steps = plan(reading, analyst)                                        the analyst's steps for it
+
+A question's plan is four choices from known lists (kind, measure, breakdown, period). Jev (TypeSafe's System One
+model) answers them with calibrated probabilities in about 0.1 s; the contract it reads is written once per model by
+an LLM, checked by code, and calibrated on questions made from the model, so a decision at or above its cut-off was
+never wrong there. Below it, or for a follow-up, the question goes to the analyst's planner. Needs `typesafe-sdk`
+(the `jev` extra) and TYPESAFE_API_KEY.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
+
+from . import llm
+
+KINDS = {
+    "level": "the value of a measure, maybe broken down by something, for one period",
+    "rank": "which value of a column has the highest or lowest measure (where, which, top, worst, most)",
+    "movement": "how a measure moved or trended over time, or compares periods (up or down, versus, trend)",
+    "why": "why a measure changed, or what drove a change (drivers, causes)",
+    "definition": "what a measure is made of, means, or how it is calculated",
+    "compare_values": "a measure for two or more named values side by side (Texas vs Illinois)",
+    "follow_up": "refers to an earlier answer instead of saying the whole question (what about, and for, same for, that one)",
+    "other": "small talk, greetings, thanks, or not a question about the data",
+}
+PERIODS = {
+    "latest_month": "the latest month with data (no period said, or 'our', 'current', 'now')",
+    "last_vs_prior_month": "last month against the month before (change last month, drop, increase recently)",
+    "vs_year_ago": "against the same period a year earlier (versus last year, year over year)",
+    "trend_12m": "a trend over the last twelve months (trend, over time, trending)",
+    "year_to_date": "this year so far (this year, YTD)",
+    "all": "all time, or no period applies",
+}
+NONE = "none"
+CUTS = [round(0.6 + 0.05 * i, 2) for i in range(8)]  # 0.6 .. 0.95
+KIND_MIN = 0.8  # a question of two kinds ("where is it highest, and how has it moved") falls back
+MAX_OPTIONS = 250  # Jev's limit per Choice is 255
+_TIME_VARIANT = re.compile(r"_(pm|py|yoy|yoy_pct|pct_change|ytd|qtd|mtd|ly|prior|pp|l12m|r12)(_.*)?$")
+_SEGMENT = re.compile(r"_(commercial|individual|medicaid|medicare_advantage|fully_insured|self_funded|aso|level_funded|"
+                      r"65|under_65|high|low|tx|il|ok|nm|mt)$")
+_PERIOD_WORDS = re.compile(r"\b(month|months|year|years|ytd|quarter|week|today|yesterday|trend|trending|over time|since|"
+                           r"last|prior|previous|ago|versus|vs|recent|recently|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|"
+                           r"nov|dec|20\d\d)\b", re.I)
+STATES = {"alabama": "AL", "alaska": "AK", "arizona": "AZ", "arkansas": "AR", "california": "CA", "colorado": "CO",
+          "connecticut": "CT", "delaware": "DE", "florida": "FL", "georgia": "GA", "hawaii": "HI", "idaho": "ID",
+          "illinois": "IL", "indiana": "IN", "iowa": "IA", "kansas": "KS", "kentucky": "KY", "louisiana": "LA",
+          "maine": "ME", "maryland": "MD", "massachusetts": "MA", "michigan": "MI", "minnesota": "MN",
+          "mississippi": "MS", "missouri": "MO", "montana": "MT", "nebraska": "NE", "nevada": "NV",
+          "new hampshire": "NH", "new jersey": "NJ", "new mexico": "NM", "new york": "NY", "north carolina": "NC",
+          "north dakota": "ND", "ohio": "OH", "oklahoma": "OK", "oregon": "OR", "pennsylvania": "PA",
+          "rhode island": "RI", "south carolina": "SC", "south dakota": "SD", "tennessee": "TN", "texas": "TX",
+          "utah": "UT", "vermont": "VT", "virginia": "VA", "washington": "WA", "west virginia": "WV",
+          "wisconsin": "WI", "wyoming": "WY"}
+
+
+# ------------------------------------------------------------------ the contract
+
+def capture_hash(folder: Path) -> str:
+    return hashlib.sha256((Path(folder) / "capture.yaml").read_bytes()).hexdigest()[:16]
+
+
+def skeleton(analyst) -> dict:
+    """The contract's options, from the capture: base measures, the analyst's columns with some of their values."""
+    from .bi_agent import describe
+    layer = analyst.layer
+    measures = {k: {"label": m.get("label", k), "definition": describe(layer, k)[:300]}
+                for k, m in layer.metrics.items()
+                if m.get("status") == "captured" and not m.get("hidden")
+                and not _TIME_VARIANT.search(k) and not _SEGMENT.search(k)}
+    headline = [k for k in re.findall(r"^- ([a-z0-9_]+)", analyst.prompt(), re.M) if k in measures]
+    columns = {c: {"values": [str(x) for x in (v or [])[:10]]} for c, v in sorted((analyst._values or {}).items())}
+    return {"measures": measures, "columns": columns, "headline": list(dict.fromkeys(headline))}
+
+
+DESCRIBE = ("You write option descriptions for a classifier that maps a health plan analyst's question to a Power BI "
+            "measure or column. For each item write one line (max 25 words): what it means in plain business terms, "
+            "then 'Also called:' and the words and phrases people use for it (synonyms, abbreviations, question words "
+            "such as 'where' for a geography). Never invent data. Return only a JSON object {key: description} with "
+            "exactly the keys given.")
+
+
+def _json_object(text: str) -> dict:
+    m = re.search(r"\{.*\}", text, re.S)
+    if not m:
+        raise ValueError("no JSON object in the reply")
+    return json.loads(m.group(0))
+
+
+def describe_options(sk: dict, model: str, batch: int = 50) -> dict:
+    """One line per measure and column, written by the LLM once; checked against the options it was given."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def ask(kind: str, items: dict) -> dict:
+        last = None
+        for _ in range(3):
+            try:
+                got = _json_object(llm.complete(f"{kind}:\n{json.dumps(items)}", system=DESCRIBE, model=model, timeout=300))
+                return {k: str(v) for k, v in got.items()}
+            except Exception as e:  # noqa: BLE001 - the LLM's reply is retried, then the build stops
+                last = e
+        raise RuntimeError(f"the LLM did not describe {kind.lower()}: {last}")
+
+    keys = list(sk["measures"])
+    parts = [{k: sk["measures"][k] for k in keys[i:i + batch]} for i in range(0, len(keys), batch)]
+    with ThreadPoolExecutor(8) as pool:
+        cols = pool.submit(ask, "Columns (with some of their values)", sk["columns"])
+        got = list(pool.map(lambda p: ask("Measures (key: label and definition)", p), parts))
+    out = {"columns": cols.result(), "measures": {k: v for p in got for k, v in p.items()}}
+    check(sk, out)
+    return out
+
+
+def check(sk: dict, desc: dict) -> None:
+    """Every option described, none invented: the LLM may word them, not change them."""
+    for part in ("measures", "columns"):
+        have, want = set(desc.get(part) or {}), set(sk[part])
+        if have - want:
+            raise ValueError(f"the descriptions invent {part}: {sorted(have - want)[:5]}")
+        if want - have:
+            raise ValueError(f"the descriptions leave out {part}: {sorted(want - have)[:5]}")
+        if any(not isinstance(v, str) or not v.strip() for v in desc[part].values()):
+            raise ValueError(f"an empty description among the {part}")
+
+
+def _noun(column: str) -> str:
+    return re.sub(r"\s+", " ", column.split("[")[-1].rstrip("]")).lower()
+
+
+def calibration_set(sk: dict, model: str | None, measures: int = 12) -> list[dict]:
+    """Questions made from the model, each with its answer known by construction; the LLM rewords each in an
+    analyst's words, keeping the answer."""
+    picks = (sk["headline"] or list(sk["measures"]))[:measures]
+    cols = [c for c in sk["columns"] if len(sk["columns"][c]["values"]) >= 2]
+    out = []
+    for i, m in enumerate(picks):
+        label, col = sk["measures"][m]["label"], cols[i % len(cols)] if cols else None
+        out += [{"q": f"What is our {label}?", "kind": "level", "measure": m, "by": NONE, "period": "latest_month"},
+                {"q": f"Why did {label} change last month?", "kind": "why", "measure": m, "by": NONE,
+                 "period": "last_vs_prior_month"},
+                {"q": f"How has {label} trended over the last 12 months?", "kind": "movement", "measure": m, "by": NONE,
+                 "period": "trend_12m"},
+                {"q": f"What is {label} made of?", "kind": "definition", "measure": m}]
+        if col:
+            vals = sk["columns"][col]["values"][:2]
+            out += [{"q": f"Which {_noun(col)} has the highest {label}?", "kind": "rank", "measure": m, "by": col,
+                     "period": "latest_month"},
+                    {"q": f"Compare {label} for {vals[0]} and {vals[1]}", "kind": "compare_values", "measure": m,
+                     "by": col, "period": "latest_month"}]
+    out += [{"q": q, "kind": "other"} for q in ("thanks", "hello there", "that's great, thank you")]
+    if model:
+        prompt = ("Reword each question as a health plan analyst would ask it in chat, keeping exactly its meaning "
+                  "(the same measure, breakdown and period). Return only a JSON object {index: question}.\n"
+                  + json.dumps({str(i): c["q"] for i, c in enumerate(out)}))
+        try:
+            got = _json_object(llm.complete(prompt, system="You rewrite questions faithfully.", model=model, timeout=300))
+            out += [{**c, "q": str(got[str(i)])} for i, c in enumerate(list(out)) if str(i) in got]
+        except Exception as e:  # noqa: BLE001 - the templates alone still calibrate
+            print(f"[jev] rewording skipped: {e}", file=sys.stderr)
+    return out
+
+
+# ------------------------------------------------------------------ reading a question
+
+@dataclass
+class Reading:
+    question: str
+    kind: str = ""
+    measure: str = ""
+    by: str = NONE
+    period: str = "latest_month"
+    filters: dict = field(default_factory=dict)
+    probs: dict = field(default_factory=dict)  # decision -> (choice, p)
+    decided: bool = False
+    why: str = ""  # why it falls back
+    ms: int = 0
+
+    def said(self, labels: dict) -> str:
+        parts = [labels.get(self.measure, self.measure)] if self.measure else []
+        if self.by != NONE:
+            parts.append(f"by {self.by}")
+        if self.filters:
+            parts.append(", ".join(f"{c} = {v}" for c, v in self.filters.items()))
+        parts.append(self.period.replace("_", " "))
+        conf = min((p for _, p in self.probs.values()), default=0)
+        return f"{self.kind}: " + ", ".join(parts) + f" (Jev {conf:.2f})"
+
+
+def _words(t: str) -> set[str]:
+    w = set(re.findall(r"[a-z0-9]+", t.lower().replace("1,000", "1000").replace("1_000", "1000")))
+    syn = {"pharmacy": "rx", "drug": "rx", "scripts": "script", "er": "emergency", "admissions": "admits"}
+    return w | {syn[x] for x in w if x in syn}
+
+
+class Reader:
+    """Jev over a model's contract."""
+
+    def __init__(self, contract: dict, values: dict | None = None):
+        self.c, self.values = contract, values or {}
+        self.cut = float(contract["cutoff"])
+
+    @classmethod
+    def load(cls, folder: str | Path, analyst=None) -> Reader | None:
+        """The reader when ANALYST_PLANNER=jev and the contract is there, enabled and fresh, else None."""
+        if os.environ.get("ANALYST_PLANNER", "").lower() != "jev":
+            return None
+        path = Path(folder) / "jev" / "contract.json"
+        if not path.exists():
+            print(f"[jev] no contract at {path}: the planner answers", file=sys.stderr)
+            return None
+        c = json.loads(path.read_text(encoding="utf-8"))
+        if not c.get("enabled"):
+            print("[jev] the contract is not enabled (no cut-off decides enough): the planner answers", file=sys.stderr)
+            return None
+        if c.get("capture") != capture_hash(Path(folder)):
+            print("[jev] the contract is stale (the capture changed): the planner answers", file=sys.stderr)
+            return None
+        return cls(c, getattr(analyst, "_values", None) or {})
+
+    def questions(self, q: str) -> dict:
+        from typesafe_sdk import Choice
+        d = self.c["descriptions"]
+        qw = _words(q)
+        score = {k: len(qw & (_words(k) | _words(t))) for k, t in d["measures"].items()}
+        picked = [k for k, s in sorted(score.items(), key=lambda x: (-x[1], len(x[0]))) if s > 0][:150]
+        keep = list(dict.fromkeys(picked + self.c["headline"]))[:MAX_OPTIONS]
+        cols = {k: d["columns"][k] for k in d["columns"]} | {NONE: "no breakdown: one number, or only over time"}
+        return {"kind": Choice(instructions="What kind of question is this?", criteria=KINDS),
+                "measure": Choice(instructions="Which measure is the question about?",
+                                  criteria={k: d["measures"][k] for k in keep}),
+                "by": Choice(instructions="Which column does the question break the measure down by, if any? A named "
+                                          "value (Texas, Medicaid) is a filter, not a breakdown.", criteria=cols),
+                "period": Choice(instructions="Which period does the question mean?", criteria=PERIODS)}
+
+    async def ask(self, q: str, client=None) -> dict:
+        """Jev's probabilities for the four choices: {decision: {option: p}}."""
+        from typesafe_sdk import AsyncTypeSafeClient
+        client = client or AsyncTypeSafeClient()
+        r = await client.system_one({"question": q, "latest_month_with_data": self.c.get("latest", "")}, self.questions(q),
+                                    model=os.environ.get("JEV_MODEL") or None)
+        return {k: dict(r.answers[k].probabilities) for k in ("kind", "measure", "by", "period")}
+
+    def named(self, q: str) -> dict:
+        """Values the question names, matched against the columns' values in code: {column: [values]}."""
+        low, out = f" {q.lower()} ", {}
+        for col, vals in self.values.items():
+            hit = []
+            for v in vals:
+                s = str(v)
+                if len(s) >= 2 and re.search(rf"(?<![a-z0-9]){re.escape(s.lower())}(?![a-z0-9])", low):
+                    hit.append(v)
+            if col.endswith("[State]"):
+                hit += [code for name, code in STATES.items()
+                        if re.search(rf"(?<![a-z]){name}(?![a-z])", low) and code in map(str, vals)]
+            if hit and len(hit) < len(vals):
+                out[col] = list(dict.fromkeys(hit))
+        return out
+
+    def decide(self, q: str, probs: dict, cut: float | None = None) -> Reading:
+        """The rules on Jev's probabilities (docs/powerbi/JEV_SPEC.md, "Per question")."""
+        cut = self.cut if cut is None else cut
+        top = {k: max(v.items(), key=lambda x: x[1]) for k, v in probs.items()}
+        r = Reading(q, kind=top["kind"][0], probs=top)
+        if r.kind in ("follow_up", "other"):
+            r.why = f"a {r.kind.replace('_', '-')}: the planner has the conversation"
+            return r
+        if top["kind"][1] < KIND_MIN:
+            r.why = f"the kind of question is unclear ({top['kind'][0]} {top['kind'][1]:.2f})"
+            return r
+        r.measure = top["measure"][0]
+        r.filters = self.named(q)
+        r.by = top["by"][0] if top["by"][1] >= cut or not r.filters else NONE
+        r.period = top["period"][0] if _PERIOD_WORDS.search(q) else "latest_month"
+        if r.kind == "compare_values" and r.by in r.filters:
+            r.filters = {c: v for c, v in r.filters.items() if c != r.by} | {r.by: r.filters[r.by]}
+        scored = {"measure": top["measure"]} | ({"by": top["by"]} if r.by == top["by"][0] else {}) | \
+            ({"period": top["period"]} if _PERIOD_WORDS.search(q) else {})
+        low = [f"{k} {c} {p:.2f}" for k, (c, p) in scored.items() if p < cut]
+        if low:
+            r.why = f"not sure enough: {', '.join(low)} (cut-off {cut})"
+            return r
+        if r.kind in ("rank", "compare_values") and r.by == NONE:
+            r.why = f"a {r.kind} question needs a column to break it down by"
+            return r
+        r.decided = True
+        return r
+
+    async def read(self, q: str, client=None) -> Reading:
+        t = time.monotonic()
+        try:
+            probs = await self.ask(q, client)
+        except Exception as e:  # noqa: BLE001 - Jev down or refused: the planner answers
+            return Reading(q, why=f"Jev did not answer ({type(e).__name__}: {str(e)[:120]})",
+                           ms=int((time.monotonic() - t) * 1000))
+        r = self.decide(q, probs)
+        r.ms = int((time.monotonic() - t) * 1000)
+        return r
+
+
+# ------------------------------------------------------------------ the steps
+
+def _month(ym: str, back: int) -> str:
+    y, m = int(ym[:4]), int(ym[5:7]) - back
+    while m < 1:
+        y, m = y - 1, m + 12
+    return f"{y:04d}-{m:02d}"
+
+
+def months(period: str, latest: str) -> list[str]:
+    if period == "last_vs_prior_month":
+        return [_month(latest, 1), latest]
+    if period == "vs_year_ago":
+        return [_month(latest, 12), latest]
+    if period == "trend_12m":
+        return [_month(latest, i) for i in range(11, -1, -1)]
+    if period == "year_to_date":
+        return [f"{latest[:4]}-{m:02d}" for m in range(1, int(latest[5:7]) + 1)]
+    if period == "all":
+        return []
+    return [latest]
+
+
+def plan(r: Reading, date_column: str | None, latest: str | None) -> dict:
+    """The steps for a decided reading: {"steps": [...], "explain": {...} | None, "describe": key | None}."""
+    m, by, f = r.measure, ([] if r.by == NONE else [r.by]), dict(r.filters)
+    if r.kind == "definition":
+        return {"steps": [], "explain": None, "describe": m}
+    if not date_column or not latest:
+        per, span = None, []
+    else:
+        per = f"{date_column}:month"
+        span = months(r.period, latest)
+    one = ({per: span[-1]} if per and span else {})
+    if r.kind == "level":
+        flt = ({per: span} if per and len(span) > 1 else one)
+        return {"steps": [{"metrics": [m], "by": by + ([per] if per and len(span) > 1 else []), "filters": {**f, **flt},
+                           "show": True}], "explain": None, "describe": None}
+    if r.kind == "rank":
+        return {"steps": [{"metrics": [m], "by": by, "filters": {**f, **one}, "order_by": m, "ascending": False,
+                           "show": True}], "explain": None, "describe": None}
+    if r.kind == "compare_values":
+        return {"steps": [{"metrics": [m], "by": by, "filters": {**f, **one}, "show": True}], "explain": None,
+                "describe": None}
+    if r.kind == "movement":
+        span = span if len(span) > 1 else (months("last_vs_prior_month", latest) if latest else [])
+        return {"steps": [{"metrics": [m], "by": by + ([per] if per else []), "filters": {**f, **({per: span} if per else {})},
+                           "show": True}], "explain": None, "describe": None}
+    if r.kind == "why":
+        two = months(r.period if r.period in ("vs_year_ago", "last_vs_prior_month") else "last_vs_prior_month", latest) \
+            if latest else []
+        steps = [{"metrics": [m], "by": [per] if per else [], "filters": {**f, **({per: two} if per else {})}, "show": True}]
+        explain = {"metric": m, "period": per, "now": two[-1], "before": two[0], "filters": f or None} if per and two else None
+        return {"steps": steps, "explain": explain, "describe": None}
+    raise ValueError(f"no steps for a {r.kind} question")
+
+
+# ------------------------------------------------------------------ calibration and the build
+
+async def _answers(reader: Reader, cases: list[dict], client=None, at_once: int = 8) -> list[dict]:
+    sem = asyncio.Semaphore(at_once)
+
+    async def one(c):
+        async with sem:
+            return await reader.ask(c["q"], client)
+    return await asyncio.gather(*(one(c) for c in cases))
+
+
+def calibrate(reader: Reader, cases: list[dict], probs: list[dict]) -> dict:
+    """The lowest cut-off with no wrong decision, and what each cut-off decides."""
+    table = []
+    for cut in CUTS:
+        decided = wrong = 0
+        misses = []
+        for c, p in zip(cases, probs):
+            r = reader.decide(c["q"], p, cut)
+            if c["kind"] == "other":
+                ok_fallback = r.kind in ("other", "follow_up")
+                wrong += not ok_fallback
+                if not ok_fallback:
+                    misses.append(c["q"])
+                continue
+            if not r.decided:
+                continue
+            decided += 1
+            bad = r.kind != c["kind"] or r.measure != c["measure"] or \
+                ("by" in c and c["by"] != NONE and r.by != c["by"] and c["by"] not in r.filters) or \
+                ("period" in c and r.period != c["period"])
+            if bad:
+                wrong += 1
+                misses.append(c["q"])
+        table.append({"cutoff": cut, "decided": decided, "of": sum(c["kind"] != "other" for c in cases), "wrong": wrong,
+                      "misses": misses[:10]})
+    clean = [t for t in table if t["wrong"] == 0]
+    best = clean[0] if clean else None
+    return {"cutoff": best["cutoff"] if best else None, "coverage": (best["decided"] / best["of"]) if best and best["of"] else 0,
+            "table": table}
+
+
+def build(folder: str | Path, model: str = "gpt-5.4", out: str | Path | None = None) -> dict:
+    """Writes <capture>/jev/contract.json: options, the LLM's descriptions (checked), the cut-off from calibration."""
+    from . import analyst as analyst_mod
+    from .bi_agent import BIToolkit
+    from .bilayer import BILayer
+    from .biwarehouse import Warehouse
+    folder = Path(folder)
+    layer = BILayer.load(folder)
+    kit = BIToolkit(layer, Warehouse.open(folder, layer))
+    a = analyst_mod.Analyst(kit, folder)
+    a._ready.wait()
+    t = time.monotonic()
+    sk = skeleton(a)
+    desc = describe_options(sk, model)
+    contract = {"format": "jev-contract/1", "model": layer.model, "capture": capture_hash(folder), "llm": model,
+                "written": date.today().isoformat(), "latest": a._latest or "", "headline": sk["headline"],
+                "descriptions": desc, "cutoff": 0.95, "enabled": False}
+    cases = calibration_set(sk, model)
+    reader = Reader(contract, a._values or {})
+    probs = asyncio.run(_answers(reader, cases))
+    cal = calibrate(reader, cases, probs)
+    contract |= {"cutoff": cal["cutoff"] or 0.95, "coverage": round(cal["coverage"], 3),
+                 "enabled": bool(cal["cutoff"]) and cal["coverage"] >= 1 / 3,
+                 "calibration": {"questions": len(cases), "table": cal["table"]}}
+    body = json.dumps({k: v for k, v in contract.items() if k != "hash"}, sort_keys=True)
+    contract["hash"] = hashlib.sha256(body.encode()).hexdigest()[:16]
+    path = Path(out) if out else folder / "jev" / "contract.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(contract, indent=1), encoding="utf-8")
+    contract["_seconds"] = round(time.monotonic() - t, 1)
+    contract["_path"] = str(path)
+    return contract
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="python -m insurance_context.bijev", description=__doc__.split("\n")[0])
+    ap.add_argument("capture", help="a folder with capture.yaml")
+    ap.add_argument("--model", default="gpt-5.4", help="the LLM that writes the descriptions and rewords the checks")
+    a = ap.parse_args(argv)
+    c = build(a.capture, a.model)
+    print(f"{c['model']}: {len(c['descriptions']['measures'])} measures, {len(c['descriptions']['columns'])} columns, "
+          f"described by {c['llm']}; cut-off {c['cutoff']}, Jev decides {c.get('coverage', 0):.0%} of "
+          f"{c['calibration']['questions']} checks; {'enabled' if c['enabled'] else 'NOT enabled'}; "
+          f"{c['_seconds']}s -> {c['_path']}")
+    for row in c["calibration"]["table"]:
+        print(f"  cut-off {row['cutoff']}: decides {row['decided']}/{row['of']}, wrong {row['wrong']}"
+              + (f" ({'; '.join(row['misses'][:3])})" if row["misses"] else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

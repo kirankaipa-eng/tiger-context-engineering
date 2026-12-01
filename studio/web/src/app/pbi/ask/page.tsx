@@ -62,6 +62,7 @@ const PERIOD = /:(year|quarter|month|week|day)$/;
 const STEP: Record<string, string> = {
   list_metrics: "Reading the measures", list_columns: "Finding what it breaks down by", column_values: "Matching your words to the data",
   compute: "Computing from the Power BI measures", explore: "Reading rows", explain: "Working out what moved", analyze: "Running the analysis",
+  jev: "Jev reading the question", describe: "Reading the measure's definition",
 };
 /** "Store[Store]" -> "Store", "Calendar[Date]:month" -> "month": as a person says it. */
 const said = (ref: string) => (PERIOD.test(ref) ? ref.match(PERIOD)![1] : colLabel(ref).replace(/ · .*$/, ""));

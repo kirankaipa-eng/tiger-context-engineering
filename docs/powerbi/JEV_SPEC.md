@@ -1,0 +1,80 @@
+# Jev decides, the LLM writes: the analyst's fast path
+
+A question's plan is a handful of choices from a known list: what kind of question, which measure, broken down by
+which column, over which period. A reasoning model spends tens of seconds making them (the "Reading the question"
+step). Jev, TypeSafe's System One model, answers typed questions with calibrated probabilities in about 0.1 s. With
+`ANALYST_PLANNER=jev`, Jev makes those choices, code turns them into the analyst's steps, the engine (ontiq or the
+layer) computes them, and one LLM call (`gpt-5.4`, `ANALYST_ANSWER_MODEL`) writes the answer from the numbers. A
+question Jev is not sure of goes to today's planner, unchanged. Without the setting nothing changes.
+
+## The decision contract (written once per model, at extraction)
+
+`python -m insurance_context.bijev <capture> [--model gpt-5.4]` writes `<capture>/jev/contract.json`:
+
+- **Options, from the capture by code.**
+  - **Question kinds:** `level`, `rank`, `movement`, `why`, `definition`, `compare_values`, `follow_up`, `other`.
+  - **Measures:** every captured measure that is not hidden, a time variant (`_pm`, `_py`, `_yoy_pct`, ...) or a
+    segment copy (`_commercial`, `_medicaid`, ...). The period and the filters pick those.
+  - **Columns:** the analyst's columns, with up to ten of their values, plus `none`.
+  - **Periods:** `latest_month`, `last_vs_prior_month`, `vs_year_ago`, `trend_12m`, `year_to_date`, `all`.
+- **Descriptions, by the LLM, once.** `gpt-5.4` writes one line per measure and column: what it is, then "Also
+  called:" and the words people use for it. It may not invent options.
+- **Checked by code.** Every option is a captured measure or a mapped column, every description is a string, and none
+  is missing. A contract that fails is not written.
+- **Calibrated on questions made from the model.** Code makes test questions from templates, each with its answer
+  known by construction:
+  - which `<column>` has the highest `<measure>`;
+  - why did `<measure>` change last month;
+  - `<measure>` over the last 12 months;
+  - compare `<measure>` in `<value>` and `<value>`;
+  - what is `<measure>` made of;
+  - greetings.
+
+  `gpt-5.4` rewrites each in an analyst's own words, keeping the answer. Jev answers them all. The **cut-off** is
+  the lowest confidence in {0.6, 0.65, …, 0.95} at which no question Jev decides is wrong. The contract records
+  it, with the coverage (how many it decides) and the misses above lower cut-offs. A contract with no cut-off at
+  which it decides at least a third of the questions is written with `"enabled": false`.
+- **Versioned.** The contract holds the capture's hash, the LLM, the date and its own hash. A capture that changes
+  makes it stale; a stale contract is not used.
+
+## Per question
+
+1. **Jev reads the question** with the contract's four questions (state: the question and the latest month with
+   data). The measure options are a shortlist: the measures sharing words with the question (descriptions included),
+   then the headline measures, at most 250, which is Jev's limit.
+2. **Rules, in code:**
+   - every decision at or above the cut-off, and the kind's top at least 0.8 (a question of two kinds, "where is it
+     highest and how has it moved", falls back);
+   - `follow_up` and `other` fall back: today's planner has the conversation;
+   - a value the question names (Texas, Medicaid) is a filter, matched against the column's values in code; then
+     a breakdown below the cut-off counts as `none`;
+   - a question with no period words takes the latest month, whatever Jev says of the period.
+3. **The steps, by kind**, under the owner's scope and through `BIToolkit.measure` as every step is:
+
+   | Kind | Steps |
+   |---|---|
+   | `level` | the measure, by the breakdown if any, for the period |
+   | `rank` | the measure by the breakdown, ordered high to low, for the period (a breakdown is required, else fall back) |
+   | `movement` | the measure by month over the period's months, and by the breakdown if any |
+   | `why` | the measure for the two periods, then `explain` one layer down |
+   | `compare_values` | the measure by the column, filtered to the named values |
+   | `definition` | the measure's description (`describe`), no numbers |
+
+4. **The answer:** one call to `gpt-5.4` with the analyst's answer rules, the question, the results (as the tools
+   return them, footnotes included) and the reading. It is streamed to the page as the planner's answer is.
+5. **The page:** the same events (`agent_tool_call` for each tool, `pbi_result`, `chunk`, `result`). A first
+   activity item says "Jev read it as: Total PMPM, by State, September 2026 (0.94)", or why it handed over.
+6. **The trace:** the reading, the probabilities, the rules applied and the times, in the server log.
+
+## Acceptance
+
+Tests in `tests/test_bijev.py`. Jev itself is faked in unit tests; a live test runs with `TYPESAFE_API_KEY`.
+
+1. The contract has every option from the capture and no other, rejects an LLM reply that invents or drops one, and
+   is stale when the capture changes.
+2. The cut-off is the lowest with no wrong decision on the calibration set, and the coverage is recorded.
+3. Each rule: a split kind, `follow_up`, `other`, a low decision fall back; a named value becomes a filter; no period
+   words means the latest month.
+4. Each kind's steps are as in the table, and their numbers equal the planner's steps for the same reading.
+5. With `ANALYST_PLANNER=jev`, a question the contract decides streams the same event types as today, with one LLM
+   call, and a question it does not decide runs today's planner unchanged.

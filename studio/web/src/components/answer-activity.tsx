@@ -32,7 +32,8 @@ export function Elapsed({ start, end }: { start: number; end?: number }) {
 /** A tool's summary as its step heads and the engine its footnotes name. */
 export function stepsOf(summary: string): Pick<Activity, "steps" | "engine"> {
   const lines = summary.split("\n");
-  const steps = lines.filter((l) => /^\s*R\d+ /.test(l)).map((l) => l.trim().split(" | ")[0].slice(0, 160));
+  let steps = lines.filter((l) => /^\s*R\d+ /.test(l)).map((l) => l.trim().split(" | ")[0].slice(0, 160));
+  if (!steps.length && lines[0]?.trim()) steps = [lines[0].trim().slice(0, 200)];  // e.g. Jev's reading
   const foot = lines.find((l) => l.includes("footnotes (on screen under the chart):"));
   const engine = foot?.match(/Computed by [^.]+\./)?.[0];
   return { ...(steps.length ? { steps } : {}), ...(engine ? { engine } : {}) };

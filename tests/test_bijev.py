@@ -1,0 +1,172 @@
+"""Jev decides, the LLM writes (docs/powerbi/JEV_SPEC.md): the contract, the rules, the steps and the fast path.
+Jev's answers are fixed probabilities here; the contract's live calibration needs TYPESAFE_API_KEY."""
+
+import asyncio
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+
+from insurance_context import bijev
+from insurance_context.bijev import NONE, Reader, calibrate, check, months, plan
+
+DEMO = Path(__file__).resolve().parents[1] / "build" / "pbi" / "plains-health"
+VALUES = {"Member[State]": ["IL", "OK", "TX"], "Member[Line of Business]": ["Commercial", "Medicaid", "Medicare Advantage"],
+          "Member[Plan]": ["Gold HMO", "Silver PPO"]}
+CONTRACT = {"cutoff": 0.75, "latest": "2026-09", "headline": ["total_pmpm"], "enabled": True, "capture": "x",
+            "descriptions": {"measures": {"total_pmpm": "Total PMPM", "rx_pmpm": "Rx PMPM"},
+                             "columns": {c: c for c in VALUES}}}
+
+
+def probs(kind=("level", 0.97), measure=("total_pmpm", 0.95), by=(NONE, 0.95), period=("latest_month", 0.9)):
+    def one(top, others):
+        k, p = top
+        rest = [o for o in others if o != k]
+        return {k: p, **{o: (1 - p) / len(rest) for o in rest}}
+    return {"kind": one(kind, list(bijev.KINDS)), "measure": one(measure, ["total_pmpm", "rx_pmpm"]),
+            "by": one(by, [*VALUES, NONE]), "period": one(period, list(bijev.PERIODS))}
+
+
+@pytest.fixture
+def reader():
+    return Reader(CONTRACT, VALUES)
+
+
+# ------------------------------------------------------------------ the contract
+
+def test_the_descriptions_may_word_the_options_never_change_them():
+    sk = {"measures": {"a": {}, "b": {}}, "columns": {"T[C]": {}}}
+    check(sk, {"measures": {"a": "x", "b": "y"}, "columns": {"T[C]": "z"}})
+    with pytest.raises(ValueError, match="invent measures"):
+        check(sk, {"measures": {"a": "x", "b": "y", "c": "w"}, "columns": {"T[C]": "z"}})
+    with pytest.raises(ValueError, match="leave out columns"):
+        check(sk, {"measures": {"a": "x", "b": "y"}, "columns": {}})
+    with pytest.raises(ValueError, match="empty description"):
+        check(sk, {"measures": {"a": "x", "b": " "}, "columns": {"T[C]": "z"}})
+
+
+def test_the_cutoff_is_the_lowest_with_no_wrong_decision(reader):
+    cases = [{"q": "What is our Total PMPM?", "kind": "level", "measure": "total_pmpm", "by": NONE, "period": "latest_month"},
+             {"q": "Which state has the highest Rx PMPM?", "kind": "rank", "measure": "rx_pmpm", "by": "Member[State]",
+              "period": "latest_month"},
+             {"q": "thanks", "kind": "other"}]
+    ps = [probs(), probs(kind=("rank", 0.99), measure=("total_pmpm", 0.72), by=("Member[State]", 0.9)),  # wrong, at 0.72
+          probs(kind=("other", 0.99))]
+    cal = calibrate(reader, cases, ps)
+    assert cal["cutoff"] == 0.75 and cal["coverage"] == 0.5
+    row = {r["cutoff"]: r for r in cal["table"]}
+    assert row[0.7]["wrong"] == 1 and row[0.7]["misses"] == ["Which state has the highest Rx PMPM?"] and row[0.75]["wrong"] == 0
+
+
+def test_the_reader_is_off_missing_disabled_or_stale_unless_all_is_well(tmp_path, monkeypatch):
+    (tmp_path / "capture.yaml").write_text("model: x\n")
+    monkeypatch.delenv("ANALYST_PLANNER", raising=False)
+    assert Reader.load(tmp_path) is None  # off
+    monkeypatch.setenv("ANALYST_PLANNER", "jev")
+    assert Reader.load(tmp_path) is None  # no contract
+    (tmp_path / "jev").mkdir()
+    c = {**CONTRACT, "capture": bijev.capture_hash(tmp_path)}
+    (tmp_path / "jev" / "contract.json").write_text(json.dumps({**c, "enabled": False}))
+    assert Reader.load(tmp_path) is None  # disabled
+    (tmp_path / "jev" / "contract.json").write_text(json.dumps(c))
+    assert isinstance(Reader.load(tmp_path), Reader)
+    (tmp_path / "capture.yaml").write_text("model: y\n")
+    assert Reader.load(tmp_path) is None  # stale
+
+
+# ------------------------------------------------------------------ the rules
+
+def test_a_sure_reading_is_decided(reader):
+    r = reader.decide("Why did Total PMPM change last month?", probs(kind=("why", 0.99), period=("last_vs_prior_month", 0.96)))
+    assert r.decided and (r.kind, r.measure, r.by, r.period) == ("why", "total_pmpm", NONE, "last_vs_prior_month")
+
+
+@pytest.mark.parametrize("q,p,why", [
+    ("Where is Total PMPM highest, and how has it moved?", probs(kind=("rank", 0.72)), "kind of question is unclear"),
+    ("what about Texas?", probs(kind=("follow_up", 0.95)), "follow-up"),
+    ("thanks", probs(kind=("other", 0.99)), "other"),
+    ("Which drug class costs the most?", probs(kind=("rank", 0.99), measure=("rx_pmpm", 0.43), by=("Member[Plan]", 0.9)),
+     "not sure enough: measure"),
+    ("Which one is highest on Total PMPM?", probs(kind=("rank", 0.99)), "needs a column"),
+])
+def test_what_jev_is_not_sure_of_goes_to_the_planner(reader, q, p, why):
+    r = reader.decide(q, p)
+    assert not r.decided and why in r.why
+
+
+def test_a_named_value_is_a_filter_and_no_period_words_means_the_latest_month(reader):
+    r = reader.decide("What is the Total PMPM for Medicare Advantage in Texas?",
+                      probs(by=("Member[Line of Business]", 0.51), period=("all", 0.8)))
+    assert r.decided and r.by == NONE and r.period == "latest_month"
+    assert r.filters == {"Member[State]": ["TX"], "Member[Line of Business]": ["Medicare Advantage"]}
+    c = reader.decide("Compare Total PMPM in Texas and Illinois",
+                      probs(kind=("compare_values", 0.99), by=("Member[State]", 0.97)))
+    assert c.decided and c.by == "Member[State]" and c.filters == {"Member[State]": ["IL", "TX"]}
+
+
+# ------------------------------------------------------------------ the steps
+
+def test_each_kind_has_its_steps():
+    r = bijev.Reading("q", kind="level", measure="m", by=NONE, period="latest_month", decided=True)
+    d = "Calendar[Date]"
+    assert plan(r, d, "2026-09")["steps"] == [{"metrics": ["m"], "by": [], "filters": {f"{d}:month": "2026-09"}, "show": True}]
+    r.kind, r.by = "rank", "Member[State]"
+    assert plan(r, d, "2026-09")["steps"][0] == {"metrics": ["m"], "by": ["Member[State]"], "filters": {f"{d}:month": "2026-09"},
+                                                 "order_by": "m", "ascending": False, "show": True}
+    r.kind, r.by, r.period = "movement", NONE, "trend_12m"
+    s = plan(r, d, "2026-09")["steps"][0]
+    assert s["by"] == [f"{d}:month"] and s["filters"][f"{d}:month"] == months("trend_12m", "2026-09") and len(s["filters"][f"{d}:month"]) == 12
+    r.kind, r.period = "why", "vs_year_ago"
+    p = plan(r, d, "2026-09")
+    assert p["explain"] == {"metric": "m", "period": f"{d}:month", "now": "2026-09", "before": "2025-09", "filters": None}
+    r.kind = "definition"
+    assert plan(r, d, "2026-09") == {"steps": [], "explain": None, "describe": "m"}
+    assert months("year_to_date", "2026-03") == ["2026-01", "2026-02", "2026-03"] and months("last_vs_prior_month", "2026-01") == ["2025-12", "2026-01"]
+
+
+# ------------------------------------------------------------------ the fast path, end to end
+
+def test_a_decided_question_runs_on_the_fast_path_with_one_llm_call(tmp_path, monkeypatch):
+    if not (DEMO / "pilot.duckdb").exists():
+        pytest.skip("the demo model is not built here")
+    from insurance_context import analyst, llm
+    from insurance_context.bi_agent import BIToolkit
+    from insurance_context.bilayer import BILayer
+    from insurance_context.biwarehouse import Warehouse
+
+    for name in ("capture.yaml", "pilot.duckdb", "pilot.duckdb.about"):
+        if (DEMO / name).exists():
+            shutil.copy(DEMO / name, tmp_path / name)
+    (tmp_path / "jev").mkdir()
+    (tmp_path / "jev" / "contract.json").write_text(json.dumps({**CONTRACT, "capture": bijev.capture_hash(tmp_path)}))
+    monkeypatch.setenv("ANALYST_PLANNER", "jev")
+    calls = []
+    monkeypatch.setattr(llm, "complete", lambda prompt, **kw: calls.append((prompt, kw)) or "Total PMPM was $500.")
+
+    async def fake_ask(self, q, client=None):
+        return probs(kind=("rank", 0.99), by=("Member[State]", 0.95))
+    monkeypatch.setattr(Reader, "ask", fake_ask)
+    layer = BILayer.load(tmp_path)
+    kit = BIToolkit(layer, Warehouse.open(tmp_path, layer))
+    tools, prompt, wrap = analyst.install(kit, tmp_path)
+
+    class Orch:
+        _system_prompt, _model_name = prompt, None
+
+        async def stream(self, message, session_id="default", **kw):  # the planner: must not run
+            raise AssertionError("the planner ran")
+            yield ""
+
+    orch = wrap(Orch())
+
+    async def run():
+        return [json.loads(line) async for line in orch.stream("Which state has the highest Total PMPM?")]
+    events = asyncio.run(run())
+    kinds = [e["type"] for e in events]
+    assert kinds == ["agent_status", "agent_tool_call", "agent_tool_call", "agent_tool_call", "agent_tool_call", "chunk", "result"]
+    tools_run = [(e["data"]["tool"], e["data"]["status"]) for e in events if e["type"] == "agent_tool_call"]
+    assert tools_run == [("jev", "started"), ("jev", "completed"), ("compute", "started"), ("compute", "completed")]
+    assert "R1 ok" in events[4]["data"]["summary"] and events[-1]["data"]["answer"] == "Total PMPM was $500."
+    assert len(calls) == 1 and calls[0][1]["model"] == "gpt-5.4" and "Member[State]" in calls[0][0]
+    assert kit.results[-1]["by"] == ["Member[State]"]  # the page draws what the fast path computed
