@@ -170,3 +170,30 @@ def test_a_decided_question_runs_on_the_fast_path_with_one_llm_call(tmp_path, mo
     assert "R1 ok" in events[4]["data"]["summary"] and events[-1]["data"]["answer"] == "Total PMPM was $500."
     assert len(calls) == 1 and calls[0][1]["model"] == "gpt-5.4" and "Member[State]" in calls[0][0]
     assert kit.results[-1]["by"] == ["Member[State]"]  # the page draws what the fast path computed
+
+
+def test_where_is_the_models_geography_and_a_two_part_question_is_answered_whole(reader):
+    p = probs(kind=("rank", 0.68), by=(NONE, 0.68), period=("trend_12m", 0.39))
+    p["kind"]["movement"] = 0.31
+    p["asks_where"] = {"true": 0.96}
+    r = reader.decide("Where is Total PMPM highest, and how has it moved?", p)
+    assert r.decided and (r.kind, r.by) == ("rank_movement", "Member[State]")
+    steps = plan(r, "Calendar[Date]", "2026-09")["steps"]
+    assert steps[0]["by"] == ["Member[State]"] and steps[0]["order_by"] == "total_pmpm"
+    assert steps[1] == {"metrics": ["total_pmpm"], "by": ["Member[State]", "Calendar[Date]:month"],
+                        "filters": {"Calendar[Date]:month": ["2025-09", "2026-09"]}}
+    p["asks_where"] = {"true": 0.4}  # not sure it asks where: no breakdown, so a rank falls back
+    assert not reader.decide("Where is Total PMPM highest, and how has it moved?", p).decided
+    p2 = probs(kind=("rank", 0.6))
+    p2["kind"]["movement"], p2["kind"]["level"] = 0.2, 0.2  # rank and movement do not cover it
+    assert "unclear" in reader.decide("Total PMPM?", p2).why
+
+
+def test_a_ranking_that_also_asks_how_it_moved_is_both_and_unsure_falls_back(reader):
+    p = probs(kind=("rank", 0.97), by=("Member[State]", 0.9))
+    p["asks_change"] = {"true": 0.96}
+    assert reader.decide("Which state is highest on Total PMPM, and how has it changed?", p).kind == "rank_movement"
+    p["asks_change"] = {"true": 0.02}
+    assert reader.decide("Which state is highest on Total PMPM?", p).kind == "rank"
+    p["asks_change"] = {"true": 0.5}
+    assert "unsure whether it also asks how it moved" in reader.decide("Which state, Total PMPM?", p).why

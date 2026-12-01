@@ -47,6 +47,8 @@ PERIODS = {
     "all": "all time, or no period applies",
 }
 NONE = "none"
+PAIR = 0.95  # rank and movement together at least this: "where is it highest, and how has it moved"
+_GEOGRAPHY = re.compile(r"\[(State|Region|Geography|Territory|Market)\]$", re.I)
 CUTS = [round(0.6 + 0.05 * i, 2) for i in range(8)]  # 0.6 .. 0.95
 KIND_MIN = 0.8  # a question of two kinds ("where is it highest, and how has it moved") falls back
 MAX_OPTIONS = 250  # Jev's limit per Choice is 255
@@ -69,6 +71,12 @@ STATES = {"alabama": "AL", "alaska": "AK", "arizona": "AZ", "arkansas": "AR", "c
 
 
 # ------------------------------------------------------------------ the contract
+
+def geography(columns) -> str | None:
+    """The column "where" asks about: a member's state (or region) before a provider's."""
+    hits = [c for c in columns if _GEOGRAPHY.search(c)]
+    return next((c for c in hits if c.lower().startswith("member")), hits[0] if hits else None)
+
 
 def capture_hash(folder: Path) -> str:
     return hashlib.sha256((Path(folder) / "capture.yaml").read_bytes()).hexdigest()[:16]
@@ -161,6 +169,11 @@ def calibration_set(sk: dict, model: str | None, measures: int = 12) -> list[dic
                      "period": "latest_month"},
                     {"q": f"Compare {label} for {vals[0]} and {vals[1]}", "kind": "compare_values", "measure": m,
                      "by": col, "period": "latest_month"}]
+        geo = geography(sk["columns"])
+        if geo:
+            out += [{"q": f"Where is {label} highest?", "kind": "rank", "measure": m, "by": geo, "period": "latest_month"},
+                    {"q": f"Where is {label} highest, and how has it moved?", "kind": "rank_movement", "measure": m,
+                     "by": geo}]
     out += [{"q": q, "kind": "other"} for q in ("thanks", "hello there", "that's great, thank you")]
     if model:
         prompt = ("Reword each question as a health plan analyst would ask it in chat, keeping exactly its meaning "
@@ -188,6 +201,7 @@ class Reading:
     decided: bool = False
     why: str = ""  # why it falls back
     ms: int = 0
+    confidence: float = 0.0  # the lowest probability among the decisions the reading rests on
 
     def said(self, labels: dict) -> str:
         parts = [labels.get(self.measure, self.measure)] if self.measure else []
@@ -196,8 +210,7 @@ class Reading:
         if self.filters:
             parts.append(", ".join(f"{c} = {v}" for c, v in self.filters.items()))
         parts.append(self.period.replace("_", " "))
-        conf = min((p for _, p in self.probs.values()), default=0)
-        return f"{self.kind}: " + ", ".join(parts) + f" (Jev {conf:.2f})"
+        return f"{self.kind}: " + ", ".join(parts) + f" (Jev {self.confidence:.2f})"
 
 
 def _words(t: str) -> set[str]:
@@ -212,6 +225,7 @@ class Reader:
     def __init__(self, contract: dict, values: dict | None = None):
         self.c, self.values = contract, values or {}
         self.cut = float(contract["cutoff"])
+        self.geography = contract.get("geography") or geography(contract["descriptions"]["columns"])
 
     @classmethod
     def load(cls, folder: str | Path, analyst=None) -> Reader | None:
@@ -232,7 +246,7 @@ class Reader:
         return cls(c, getattr(analyst, "_values", None) or {})
 
     def questions(self, q: str) -> dict:
-        from typesafe_sdk import Choice
+        from typesafe_sdk import Choice, Noul
         d = self.c["descriptions"]
         qw = _words(q)
         score = {k: len(qw & (_words(k) | _words(t))) for k, t in d["measures"].items()}
@@ -244,7 +258,15 @@ class Reader:
                                   criteria={k: d["measures"][k] for k in keep}),
                 "by": Choice(instructions="Which column does the question break the measure down by, if any? A named "
                                           "value (Texas, Medicaid) is a filter, not a breakdown.", criteria=cols),
-                "period": Choice(instructions="Which period does the question mean?", criteria=PERIODS)}
+                "period": Choice(instructions="Which period does the question mean?", criteria=PERIODS),
+                "asks_where": Noul(instructions="Does the question ask where something is: which place or geography?",
+                                   criteria={"true": "It asks where (which state, region, place, location).",
+                                             "false": "It asks about something else, or names the place itself."}),
+                "asks_change": Noul(instructions="Does the question (also) ask how the measure moved or changed over time?",
+                                    criteria={"true": "It asks how it moved, changed, trended, grew or fell, or compares to an "
+                                                      "earlier period, alone or beside another ask.",
+                                              "false": "It asks only for a value, a ranking or a definition, with no change "
+                                                       "over time."})}
 
     async def ask(self, q: str, client=None) -> dict:
         """Jev's probabilities for the four choices: {decision: {option: p}}."""
@@ -252,7 +274,10 @@ class Reader:
         client = client or AsyncTypeSafeClient()
         r = await client.system_one({"question": q, "latest_month_with_data": self.c.get("latest", "")}, self.questions(q),
                                     model=os.environ.get("JEV_MODEL") or None)
-        return {k: dict(r.answers[k].probabilities) for k in ("kind", "measure", "by", "period")}
+        out = {k: dict(r.answers[k].probabilities) for k in ("kind", "measure", "by", "period")}
+        out["asks_where"] = {"true": float(r.answers["asks_where"].noul)}
+        out["asks_change"] = {"true": float(r.answers["asks_change"].noul)}
+        return out
 
     def named(self, q: str) -> dict:
         """Values the question names, matched against the columns' values in code: {column: [values]}."""
@@ -273,17 +298,31 @@ class Reader:
     def decide(self, q: str, probs: dict, cut: float | None = None) -> Reading:
         """The rules on Jev's probabilities (docs/powerbi/JEV_SPEC.md, "Per question")."""
         cut = self.cut if cut is None else cut
+        where = float((probs.get("asks_where") or {}).get("true", 0.0))
+        change = (probs.get("asks_change") or {}).get("true")  # None: not asked (an older contract's answers)
+        probs = {k: v for k, v in probs.items() if k not in ("asks_where", "asks_change")}
         top = {k: max(v.items(), key=lambda x: x[1]) for k, v in probs.items()}
         r = Reading(q, kind=top["kind"][0], probs=top)
         if r.kind in ("follow_up", "other"):
             r.why = f"a {r.kind.replace('_', '-')}: the planner has the conversation"
             return r
+        both = probs["kind"].get("rank", 0) + probs["kind"].get("movement", 0)
+        if top["kind"][0] in ("rank", "movement") and top["kind"][1] < KIND_MIN and both >= PAIR:
+            r.kind, top["kind"] = "rank_movement", ("rank_movement", both)  # two questions in one, both answered
+        if r.kind == "rank" and change is not None:  # a ranking that also asks how it moved is both
+            if change >= cut:
+                r.kind, top["kind"] = "rank_movement", ("rank_movement", min(top["kind"][1] + probs["kind"].get("movement", 0), change))
+            elif change > 1 - cut:
+                r.why = f"unsure whether it also asks how it moved (Jev {change:.2f})"
+                return r
         if top["kind"][1] < KIND_MIN:
             r.why = f"the kind of question is unclear ({top['kind'][0]} {top['kind'][1]:.2f})"
             return r
         r.measure = top["measure"][0]
         r.filters = self.named(q)
         r.by = top["by"][0] if top["by"][1] >= cut or not r.filters else NONE
+        if r.by == NONE and where >= cut and self.geography and self.geography not in r.filters:
+            r.by, top["by"] = self.geography, (self.geography, where)  # "where" is the model's geography
         r.period = top["period"][0] if _PERIOD_WORDS.search(q) else "latest_month"
         if r.kind == "compare_values" and r.by in r.filters:
             r.filters = {c: v for c, v in r.filters.items() if c != r.by} | {r.by: r.filters[r.by]}
@@ -293,10 +332,11 @@ class Reader:
         if low:
             r.why = f"not sure enough: {', '.join(low)} (cut-off {cut})"
             return r
-        if r.kind in ("rank", "compare_values") and r.by == NONE:
+        if r.kind in ("rank", "rank_movement", "compare_values") and r.by == NONE:
             r.why = f"a {r.kind} question needs a column to break it down by"
             return r
         r.decided = True
+        r.confidence = round(min([top["kind"][1], *(p for _, p in scored.values())]), 2)
         return r
 
     async def read(self, q: str, client=None) -> Reading:
@@ -352,6 +392,13 @@ def plan(r: Reading, date_column: str | None, latest: str | None) -> dict:
     if r.kind == "rank":
         return {"steps": [{"metrics": [m], "by": by, "filters": {**f, **one}, "order_by": m, "ascending": False,
                            "show": True}], "explain": None, "describe": None}
+    if r.kind == "rank_movement":  # where it is highest now, and how each moved against a year earlier
+        two = months(r.period if r.period in ("last_vs_prior_month", "vs_year_ago") else "vs_year_ago", latest) \
+            if latest else []
+        steps = [{"metrics": [m], "by": by, "filters": {**f, **one}, "order_by": m, "ascending": False, "show": True}]
+        if per and two:
+            steps.append({"metrics": [m], "by": by + [per], "filters": {**f, per: two}})
+        return {"steps": steps, "explain": None, "describe": None}
     if r.kind == "compare_values":
         return {"steps": [{"metrics": [m], "by": by, "filters": {**f, **one}, "show": True}], "explain": None,
                 "describe": None}
@@ -426,6 +473,7 @@ def build(folder: str | Path, model: str = "gpt-5.4", out: str | Path | None = N
     desc = describe_options(sk, model)
     contract = {"format": "jev-contract/1", "model": layer.model, "capture": capture_hash(folder), "llm": model,
                 "written": date.today().isoformat(), "latest": a._latest or "", "headline": sk["headline"],
+                "geography": geography(sk["columns"]),
                 "descriptions": desc, "cutoff": 0.95, "enabled": False}
     cases = calibration_set(sk, model)
     reader = Reader(contract, a._values or {})

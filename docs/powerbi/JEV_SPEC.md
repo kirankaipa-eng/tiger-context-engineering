@@ -23,7 +23,7 @@ question Jev is not sure of goes to today's planner, unchanged. Without the sett
   is missing. A contract that fails is not written.
 - **Calibrated on questions made from the model.** Code makes test questions from templates, each with its answer
   known by construction:
-  - which `<column>` has the highest `<measure>`;
+  - which `<column>` has the highest `<measure>`; where is `<measure>` highest (and how has it moved);
   - why did `<measure>` change last month;
   - `<measure>` over the last 12 months;
   - compare `<measure>` in `<value>` and `<value>`;
@@ -39,12 +39,17 @@ question Jev is not sure of goes to today's planner, unchanged. Without the sett
 
 ## Per question
 
-1. **Jev reads the question** with the contract's four questions (state: the question and the latest month with
+1. **Jev reads the question** with the contract's four choices and two yes/no questions: does it ask *where* (a
+   place), and does it *also* ask how the measure moved over time (state: the question and the latest month with
    data). The measure options are a shortlist: the measures sharing words with the question (descriptions included),
    then the headline measures, at most 250, which is Jev's limit.
 2. **Rules, in code:**
-   - every decision at or above the cut-off, and the kind's top at least 0.8 (a question of two kinds, "where is it
-     highest and how has it moved", falls back);
+   - every decision at or above the cut-off, and the kind's top at least 0.8;
+   - a question of two kinds is answered whole: a ranking whose "also asks how it moved" is at or above the cut-off
+     (or rank and movement together at least 0.95) is `rank_movement`; between 1 - cut-off and the cut-off it falls
+     back;
+   - "where" at or above the cut-off, with no breakdown chosen, breaks down by the model's geography (a member's
+     State or Region column, found by code and kept in the contract);
    - `follow_up` and `other` fall back: today's planner has the conversation;
    - a value the question names (Texas, Medicaid) is a filter, matched against the column's values in code; then
      a breakdown below the cut-off counts as `none`;
@@ -57,6 +62,7 @@ question Jev is not sure of goes to today's planner, unchanged. Without the sett
    | `rank` | the measure by the breakdown, ordered high to low, for the period (a breakdown is required, else fall back) |
    | `movement` | the measure by month over the period's months, and by the breakdown if any |
    | `why` | the measure for the two periods, then `explain` one layer down |
+   | `rank_movement` | the ranking, and the same breakdown for the latest month against a year earlier (or the month before, when asked) |
    | `compare_values` | the measure by the column, filtered to the named values |
    | `definition` | the measure's description (`describe`), no numbers |
 
