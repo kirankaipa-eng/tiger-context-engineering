@@ -67,7 +67,8 @@ How to work:
 
 How to answer: two to four sentences for the actuarial and medical-economics team, in payer terms (PMPM, member
 months, utilization per 1,000, unit cost, ALOS, MLR, risk-adjusted PMPM, trend, mix). Lead with the metric, the cell
-and the incurred month, written out (the month the results show, as "<Month> <year>"). Quantify a change in absolute and percent terms, and attribute it to
+and the period the results show, at their grain ("<Month> <year>" for a month, "Q3 <year>" for a quarter, the year
+alone for a year: never a month for a yearly figure). Quantify a change in absolute and percent terms, and attribute it to
 utilization, unit cost or mix when the drivers are given. Use only figures in the results; never state a share,
 significance, cause, seasonality or claims completion the results do not give. Figures with units: PMPM to two
 decimals, percents to one. No filler or editorializing, and no reference to the chart, the table or what is shown.
@@ -101,6 +102,8 @@ class Analyst:
         self._scope: dict | None = None
         self._values: dict[str, list] = {}
         self._latest: str | None = None
+        self._latest_by: dict[str, str | None] = {}  # another date column -> its latest month (latest_for)
+        self._others: dict[str, list[str]] = {}  # another date column -> the measures that reach only it
         self._ready = threading.Event()
         self._lock = threading.Lock()
         threading.Thread(target=self._warm, daemon=True).start()
@@ -154,6 +157,45 @@ class Analyst:
         cols.sort(key=lambda c: (not re.search(r"calendar|date", c.split("[")[0], re.IGNORECASE), c))
         return cols[0] if cols else None
 
+    def date_for(self, metrics: list[str]) -> str | None:
+        """The date column these measures reach: the model's own (date_column) when they reach it, else theirs. A
+        snapshot fact (claimants as of a year-end anchor) reaches only its own date table."""
+        main = self.date_column()
+        try:
+            cols = [c for c in self.layer.columns_for(metrics) if self.kit._type(c) == "dateTime"]
+        except Exception:  # noqa: BLE001 - a measure that reaches no table: the model's own, and the engine says why
+            return main
+        if not cols or main in cols:
+            return main
+        cols.sort(key=lambda c: (not re.search(r"calendar|date", c.split("[")[0], re.IGNORECASE), c))
+        return cols[0]
+
+    def latest_for(self, col: str | None, metrics: list[str]) -> str | None:
+        """The latest month with data on a date column: the model's own read at start, another's read once, by the
+        measure asked about, and kept."""
+        if not col:
+            return None
+        if col == self.date_column():
+            return self._latest
+        if col not in self._latest_by:
+            try:
+                have = [str(r[0])[:7] for r in self.kit.measure(metrics[:1], [f"{col}:month"],
+                                                                self.kit.resolve(self.scope_for(metrics[:1]))[0], limit=5000)[1]
+                        if r[-1] is not None]
+                self._latest_by[col] = max(have) if have else None
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning(f"latest month on {col}: {type(exc).__name__}: {exc}")
+                self._latest_by[col] = None
+        return self._latest_by[col]
+
+    def other_dates(self) -> dict[str, list[str]]:
+        """Date columns other than the model's own, each with the measures that reach it and not the model's."""
+        main, out = self.date_column(), {}
+        for k in self.layer.captured():
+            if (col := self.date_for([k])) and col != main:
+                out.setdefault(col, []).append(k)
+        return out
+
     def headline(self) -> list[str]:
         keys = [k for k in self.layer.captured() if re.search(r"pmpm", k)] or list(self.layer.captured())
         return sorted(keys, key=lambda k: ("total" not in k, k))[:1]
@@ -184,6 +226,7 @@ class Analyst:
                                                                 self.kit.resolve(self.scope_for(k))[0], limit=5000)[1]
                         if r[-1] is not None]
                 self._latest = max(have) if have else None
+            self._others = self.other_dates()
         except Exception as exc:  # noqa: BLE001 - the prompt then says less; questions still run
             LOG.warning(f"warming: {type(exc).__name__}: {exc}")
         finally:
@@ -217,6 +260,9 @@ class Analyst:
             out.append(f"Date column: {col} (grains :year :quarter :month)")
         if self._latest:
             out.append(f"Latest month with data: {self._latest}")
+        for col, keys in (self._others or {}).items():
+            out.append(f"Measures that do not reach {self.date_column()} use {col} instead (same grains), e.g. "
+                       + ", ".join(keys[:6]) + (f" and {len(keys) - 6} more" if len(keys) > 6 else ""))
         if self.scope():
             out.append("Owner's scope, applied to every number for you (never add these): "
                        + "; ".join(f"{c} = {v}" for c, v in self.scope().items()))
@@ -371,7 +417,8 @@ Content
 - Use only figures in the results; derive nothing you cannot compute from them (a difference or a percent change of
   two given figures is fine). If a result is empty or refused, state what that means for the question.
 - Lead with the finding: the metric, the cell (state, line of business, plan, cohort) and the incurred month
-  (the month the results show, written out as "<Month> <year>"). Two to four sentences and at most six figures in all, however many rows the results hold: an
+  (the period the results show, at their grain: "<Month> <year>", "Q3 <year>", or the year alone for a yearly figure).
+  Two to four sentences and at most six figures in all, however many rows the results hold: an
   analyst summarizes, never recites. A ranking: the top, the next, the gap, and the bottom only if it matters. A
   trend: where it ended, against the prior month and a year earlier, and the 12-month high and low; never month by
   month. With no cell filter the figures are for the total book of business: say "total book", never invent a cohort
@@ -438,7 +485,8 @@ class _Fast:
         yield self._ev("agent_status", {"agent_id": self.AGENT, "status": "active", "detail": "Jev read the question"})
         yield self._tool("jev", {"question": message})
         yield self._tool("jev", {}, f"Read as {r.said(a.labels())} in {r.ms} ms")
-        p = bijev.plan(r, a.date_column(), a._latest)
+        col = a.date_for([r.measure])
+        p = bijev.plan(r, col, a.latest_for(col, [r.measure]))
         results = []
         if p["describe"]:
             yield self._tool("describe", {"metric": p["describe"]})
@@ -498,7 +546,8 @@ class _Fast:
             explain = next((x["explain"] for x in reversed(a.kit.results)
                             if x.get("kind") == "explain" and x.get("asker") == me
                             and x["explain"].get("metric") == p["explain"]["metric"]), None)
-        return answer_card.build(r.kind, r, a.fetch, date_column=a.date_column(), latest=a._latest, layer=a.layer,
+        col = a.date_for([r.measure])
+        return answer_card.build(r.kind, r, a.fetch, date_column=col, latest=a.latest_for(col, [r.measure]), layer=a.layer,
                                  columns=list(a._values or {}), explain=explain)
 
     async def planner_card(self, message: str, t: dict) -> dict | None:
@@ -520,12 +569,14 @@ class _Fast:
         if explain:
             f = {c: (v if isinstance(v, list) else [v]) for c, v in (explain.get("filters") or {}).items() if ":" not in c}
             same_year = str(explain.get("before", ""))[:4] == str(explain.get("now", ""))[:4]
+            yearly = str(explain.get("period", "")).endswith(":year")
             reading = Reading(message, kind="why", measure=base(explain["metric"]), by=NONE, filters=f,
-                              period="last_vs_prior_month" if same_year else "vs_year_ago")
+                              period="named_year" if yearly else "last_vs_prior_month" if same_year else "vs_year_ago",
+                              year=str(explain.get("now", ""))[:4] if yearly else "")
             p, via = {"explain": {"metric": explain["metric"]}}, "planner steps"
         elif (rd := reading_of_steps(shown, a._latest)) is not None:
             reading = Reading(message, kind=rd["kind"], measure=base(rd["measure"]), by=rd["by"], period=rd["period"],
-                              filters=rd["filters"])
+                              filters=rd["filters"], year=rd.get("year", ""))
             via = "planner steps"
         else:
             reading = await asyncio.to_thread(self.classify, message, t.get("answer", ""), {base(k) for k in used})

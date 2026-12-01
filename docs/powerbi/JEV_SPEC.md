@@ -82,6 +82,20 @@ question Jev is not sure of goes to today's planner, unchanged. Without the sett
    activity item says "Jev read it as: Total PMPM, by State, September 2026 (0.94)", or why it handed over.
 6. **The trace:** the reading, the probabilities, the rules applied and the times, in the server log.
 
+## Years, and a measure's own date column
+
+- **Two periods at year grain.** `named_year` ("in 2024", "last year", "the full year") filters the date column at
+  `:year` to the year meant: the last year the question names, else the one before the latest for "last year", else
+  the latest's. `by_year` ("by year", "each year") puts every year side by side. A level by year is a series, so it
+  plans as a movement; a why compares the year with the one before through `explain` at `:year`. The calibration set
+  asks both of every headline measure.
+- **A measure's own date column.** The model's date column is the headline PMPM's. A measure that does not reach it
+  (a snapshot fact keyed by an anchor date, such as claimants) is planned, carded and read by the date column it does
+  reach, with that column's latest month (`Analyst.date_for`, `latest_for`). The planner's facts name those columns
+  and their measures.
+- **Naming the period.** The writer names the period at the grain the results show: a month as "September 2025", a
+  quarter as "Q3 2025", a year as "2025", never a month for a yearly figure.
+
 ## Acceptance
 
 Tests in `tests/test_bijev.py`. Jev itself is faked in unit tests; a live test runs with `TYPESAFE_API_KEY`.

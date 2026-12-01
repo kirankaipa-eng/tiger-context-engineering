@@ -45,6 +45,14 @@ findings worded from the block's own numbers.
 | `bridge`, `mix` | explain's first split: the driver's share of the change (`carries`) and of the base (`held`). Later levels are shares of their parent's change, so they are not drawn in dollars | "{driver} added {part} of the {change}" or "All of the increase came through {driver}" / "{held}% of the base, {carries}% of the increase" | "{driver} carries {share} of the increase" |
 | `rect` | utilization per 1,000 and unit cost in both months. Drawn only when their product / 12,000 is within 1.5% of the PMPM in both months; the change splits exactly into price, volume and both | "Mostly price: {cost} added {price} of the {Δ}" | "The rectangle grew upward: price, not volume" |
 
+## Year grain
+
+A reading about a year or about years (`named_year`, `by_year`) gets the card at year grain (`build_years`): `month`
+is the year ("2025"), `grain` is `year`, the trend holds one point per year with no ribbon (the page draws it as a
+line), the table sets the year against each earlier one, and the comparison is year over year. A year still under way
+carries `through` (its latest month) and its titles say so, so a part year is never read as a whole one. Rank, index
+and why blocks are cut by that year. The writer's summary tells it to name the year, never a month.
+
 ## Which blocks the page draws
 
 | Kind | Standard (default) | Fused (`NEXT_PUBLIC_FUSED_VISUALS=on`, then chosen in Settings) |

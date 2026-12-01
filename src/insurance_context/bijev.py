@@ -45,6 +45,8 @@ PERIODS = {
     "vs_year_ago": "against the same period a year earlier (versus last year, year over year)",
     "trend_12m": "a trend over the last twelve months (trend, over time, trending)",
     "year_to_date": "this year so far (this year, YTD)",
+    "named_year": "one whole calendar year, named or meant (in 2025, for 2024, last year, the full year, annual total)",
+    "by_year": "year by year, each year side by side (by year, each year, per year, annually, year over year by year)",
     "all": "all time, or no period applies",
 }
 CHANGES = {  # what a follow-up changes in the previous answer
@@ -67,7 +69,8 @@ _TIME_VARIANT = re.compile(r"_(pm|py|yoy|yoy_pct|pct_change|ytd|qtd|mtd|ly|prior
 _SEGMENT = re.compile(r"_(commercial|individual|medicaid|medicare_advantage|fully_insured|self_funded|aso|level_funded|"
                       r"65|under_65|high|low|tx|il|ok|nm|mt)$")
 _RETIRED = re.compile(r"^(zz|old|tmp|test|bak)_|_(old|bak|deprecated|backup|tmp|test|v\d+)$")
-SERIES = ("trend_12m", "year_to_date", "all")  # periods answered month by month
+SERIES = ("trend_12m", "year_to_date", "all", "by_year")  # periods answered as a series (months, or years)
+YEARS = ("named_year", "by_year")  # periods answered at year grain
 # periods that give a kind the same answer, the first the one used: a single number for "last month" is the latest
 # month whether Jev hears "the latest month" or "last month against the one before"; a ranking's movement compares
 # with a year earlier whether asked "over the year", "versus last year" or "since January"
@@ -231,7 +234,9 @@ def calibration_set(sk: dict, model: str | None, measures: int = 12) -> list[dic
                  "period": "last_vs_prior_month"},
                 {"q": f"How has {label} trended over the last 12 months?", "kind": "movement", "measure": m, "by": NONE,
                  "period": "trend_12m"},
-                {"q": f"What is {label} made of?", "kind": "definition", "measure": m}]
+                {"q": f"What is {label} made of?", "kind": "definition", "measure": m},
+                {"q": f"What was {label} last year?", "kind": "level", "measure": m, "by": NONE, "period": "named_year"},
+                {"q": f"Show {label} by year", "kind": "movement", "measure": m, "by": NONE, "period": "by_year"}]
         if col:
             vals = sk["columns"][col]["values"][:2]
             out += [{"q": f"Which {_noun(col)} has the highest {label}?", "kind": "rank", "measure": m, "by": col,
@@ -274,9 +279,11 @@ class Reading:
     ms: int = 0
     confidence: float = 0.0  # the lowest probability among the decisions the reading rests on
     via: str = ""  # "offer" (accepted the last offer) or "follow-up: <change>"
+    year: str = ""  # the year a named_year reading means ("2025")
 
     def plain(self) -> dict:
-        return {"kind": self.kind, "measure": self.measure, "by": self.by, "period": self.period, "filters": self.filters}
+        return {"kind": self.kind, "measure": self.measure, "by": self.by, "period": self.period, "filters": self.filters,
+                **({"year": self.year} if self.year else {})}
 
     def said(self, labels: dict) -> str:
         parts = [labels.get(self.measure, self.measure)] if self.measure else []
@@ -284,7 +291,7 @@ class Reading:
             parts.append(f"by {self.by}")
         if self.filters:
             parts.append(", ".join(f"{c} = {v}" for c, v in self.filters.items()))
-        parts.append(self.period.replace("_", " "))
+        parts.append(f"year {self.year}" if self.period == "named_year" and self.year else self.period.replace("_", " "))
         lead = f"{self.via}, " if self.via else ""
         return f"{lead}{self.kind}: " + ", ".join(parts) + f" (Jev {self.confidence:.2f})"
 
@@ -498,6 +505,8 @@ class Reader:
                     r.period, period_p = group[0], (group[0], p)
         if r.kind == "compare_values" and r.by in r.filters:
             r.filters = {c: v for c, v in r.filters.items() if c != r.by} | {r.by: r.filters[r.by]}
+        if r.period == "named_year":
+            r.year = year_meant(q, self.c.get("latest", ""))
         scored = {"measure": top["measure"]} | ({"by": top["by"]} if r.by != NONE and r.by == top["by"][0] else {}) | \
             ({"by": top["by"]} if r.by == NONE and not r.filters and r.kind not in ("rank", "rank_movement", "compare_values")
              else {}) | ({"period": period_p} if _PERIOD_WORDS.search(q) else {})
@@ -586,7 +595,7 @@ def reading_of_steps(steps: list[dict], latest: str | None) -> dict | None:
         return None
     by = [b for b in step.get("by") or [] if ":" not in b]
     per = [b for b in step.get("by") or [] if ":" in b]
-    filters, period = {}, "latest_month"
+    filters, period, year = {}, "latest_month", ""
     for c, v in (step.get("filters") or {}).items():
         vs = v if isinstance(v, list) else [v]
         if ":" not in c:
@@ -595,9 +604,13 @@ def reading_of_steps(steps: list[dict], latest: str | None) -> dict | None:
             for name in ("last_vs_prior_month", "vs_year_ago", "trend_12m", "year_to_date"):
                 if sorted(map(str, vs)) == months(name, latest):
                     period = name
+        elif c.endswith(":year"):  # a year asked for: the last one named is the year the answer is about
+            period, year = "named_year", str(max(int(str(x)[:4]) for x in vs))
+    if any(b.endswith(":year") for b in per) and not year:  # every year side by side
+        period = "by_year"
     kind = "rank" if step.get("order_by") else "movement" if per else "level"
     return {"kind": kind, "measure": str(step["metrics"][0]).split(":")[-1], "by": by[0] if by else NONE,
-            "period": period, "filters": filters}
+            "period": period, "filters": filters, **({"year": year} if year else {})}
 
 
 def offer_question(offer: str) -> str:
@@ -637,11 +650,46 @@ def months(period: str, latest: str) -> list[str]:
     return [latest]
 
 
+def year_meant(q: str, latest: str) -> str:
+    """The year a question names ("in 2024"), or means ("last year": the one before the latest), else the latest's."""
+    if named := re.findall(r"\b((?:19|20)\d\d)\b", q):
+        return named[-1]
+    if latest and re.search(r"\b(last|prior|previous) year\b", q, re.I):
+        return str(int(latest[:4]) - 1)
+    return latest[:4] if latest else ""
+
+
+def _plan_years(r: Reading, m: str, by: list, f: dict, date_column: str, latest: str) -> dict:
+    """The steps at year grain: one year (named_year) or every year side by side (by_year)."""
+    per = f"{date_column}:year"
+    year = int(r.year or latest[:4])
+    one, two = {per: year}, {per: [year - 1, year]}
+    every = r.period == "by_year"
+    if r.kind == "level" and every or r.kind == "movement":
+        return {"steps": [{"metrics": [m], "by": by + [per], "filters": {**f, **({} if every else two)}, "show": True}],
+                "explain": None, "describe": None}
+    if r.kind == "level":
+        return {"steps": [{"metrics": [m], "by": by, "filters": {**f, **one}, "show": True}], "explain": None, "describe": None}
+    if r.kind in ("rank", "rank_movement", "compare_values"):
+        steps = [{"metrics": [m], "by": by, "filters": {**f, **one}, "show": True,
+                  **({"order_by": m, "ascending": False} if r.kind != "compare_values" else {})}]
+        if r.kind == "rank_movement":
+            steps.append({"metrics": [m], "by": by + [per], "filters": {**f, **two}})
+        return {"steps": steps, "explain": None, "describe": None}
+    if r.kind == "why":
+        return {"steps": [{"metrics": [m], "by": [per], "filters": {**f, **two}, "show": True}],
+                "explain": {"metric": m, "period": per, "now": str(year), "before": str(year - 1), "filters": f or None},
+                "describe": None}
+    raise ValueError(f"no steps for a {r.kind} question")
+
+
 def plan(r: Reading, date_column: str | None, latest: str | None) -> dict:
     """The steps for a decided reading: {"steps": [...], "explain": {...} | None, "describe": key | None}."""
     m, by, f = r.measure, ([] if r.by == NONE else [r.by]), dict(r.filters)
     if r.kind == "definition":
         return {"steps": [], "explain": None, "describe": m}
+    if r.period in YEARS and date_column and latest:
+        return _plan_years(r, m, by, f, date_column, latest)
     if not date_column or not latest:
         per, span = None, []
     else:

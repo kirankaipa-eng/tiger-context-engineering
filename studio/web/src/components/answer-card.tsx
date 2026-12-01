@@ -393,7 +393,8 @@ const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 /** The two visuals for the card's kind, in the chosen set (ANSWER_CARD_SPEC.md, "Which blocks the page draws"). */
 export function visualsOf(card: Card, set: VisualSet): Pick[] {
   const b = card.blocks, u = card.unit, f = set === "fused";
-  const trend = (t: Trend | undefined, key = "trend", cell?: string): Pick | null => t ? { key, cell, title: f ? t.fused : t.title, draw: f ? <Ribbon t={t} unit={u} /> : <TrendLine t={t} unit={u} /> } : null;
+  // the ribbon pairs months with the same month a year before; a yearly trend has none, so it draws as a line
+  const trend = (t: Trend | undefined, key = "trend", cell?: string): Pick | null => t ? { key, cell, title: f ? t.fused : t.title, draw: f && t.ribbon.length > 1 ? <Ribbon t={t} unit={u} /> : <TrendLine t={t} unit={u} /> } : null;
   const table: Pick | null = b.table ? { key: "table", title: b.table.title, draw: <CompareTable b={b.table} unit={u} /> } : null;
   const out: (Pick | null)[] = [];
   if (card.kind === "level") {

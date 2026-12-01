@@ -289,6 +289,9 @@ def build(kind: str, reading, fetch: Callable[[list[dict]], list[dict | None]], 
     """The card for a decided reading, or None (a definition, no dates, nothing computed)."""
     if kind == "definition" or not date_column or not latest:
         return None
+    if getattr(reading, "period", "") in ("named_year", "by_year"):
+        return build_years(kind, reading, fetch, date_column=date_column, latest=latest, layer=layer, columns=columns,
+                           explain=explain, plain=plain)
     m = reading.measure
     meta = layer.metrics.get(m, {})
     label, fmt = meta.get("label", m), meta.get("format")
@@ -373,11 +376,119 @@ def build(kind: str, reading, fetch: Callable[[list[dict]], list[dict | None]], 
             "blocks": blocks}
 
 
+def year_trend_block(series: list[tuple[str, float]], year: str, label: str, cell: str, unit: str, fmt: str | None,
+                     partial: str | None = None) -> dict | None:
+    """Every year side by side, the asked year against the one before: the trend block's shape, at year grain (no
+    ribbon: there are no months to pair)."""
+    at = dict(series)
+    if year not in at or at[year] is None:
+        return None
+    shown = [(y, v) for y, v in series if v is not None]
+    now, before = at[year], at.get(str(int(year) - 1))
+    where = "" if cell == TOTAL else f" in {cell}"
+    if before:
+        p = pct(now, before)
+        title = (f"{label}{where} held flat from {int(year) - 1}" if abs(p) < 0.005 else
+                 f"{label}{where} {'rose' if p > 0 else 'fell'} {abs(p) * 100:.1f}% from {int(year) - 1} to {year}")
+    else:
+        title = f"{label}{where}, {shown[0][0]} to {shown[-1][0]}"
+    if partial:
+        title += f" ({year} through {partial})"
+    hi, lo = max(shown, key=lambda x: x[1]), min(shown, key=lambda x: x[1])
+    return {"series": [{"month": y, "value": v} for y, v in shown], "window": [y for y, _ in shown],
+            "now": {"month": year, "value": now},
+            "base": {"month": str(int(year) - 1), "value": before} if before is not None else None,
+            "high": {"month": hi[0], "value": hi[1]}, "low": {"month": lo[0], "value": lo[1]},
+            "title": title, "fused": title, "ribbon": [], "grain": "year"}
+
+
+def year_table_block(trend: dict) -> dict:
+    """The asked year against each earlier one."""
+    now = trend["now"]
+    rows = [{"label": now["month"], "value": now["value"]}]
+    for x in reversed(trend["series"]):
+        if x["month"] < now["month"]:
+            rows.append({"label": x["month"], "value": x["value"], "pct": pct(now["value"], x["value"]),
+                         "basis": "YoY" if int(x["month"]) == int(now["month"]) - 1 else f"vs {x['month']}"})
+    return {"rows": rows, "title": f"{now['month']} against earlier years"}
+
+
+def build_years(kind: str, reading, fetch, *, date_column: str, latest: str, layer, columns: list[str],
+                explain: dict | None = None, plain: Callable[[str], str] = lambda c: c.split("[")[-1].rstrip("]")) -> dict | None:
+    """The card at year grain, for a question about a year or about years: the asked year (the latest's when none is
+    named), every year beside it, and the same blocks as a month's card, cut by that year. A year still under way is
+    marked as through its latest month, so a part year is never read as a whole one."""
+    m = reading.measure
+    meta = layer.metrics.get(m, {})
+    label, fmt = meta.get("label", m), meta.get("format")
+    unit = unit_of(fmt)
+    per = f"{date_column}:year"
+    year = str(getattr(reading, "year", "") or latest[:4])
+    partial = month_name(latest).split()[0] if year == latest[:4] and latest[5:7] != "12" else None
+    filters = dict(reading.filters or {})
+    cell = cell_name(filters)
+    by = None if reading.by in (None, "none") else reading.by
+    steps = {"series": {"metrics": [m], "by": [per], "filters": dict(filters)}}
+    if kind == "level":
+        col = breakdown_column(columns, set(filters))
+        if col:
+            steps["breakdown"] = {"metrics": [m], "by": [col], "filters": {**filters, per: int(year)}}
+    if kind in ("rank", "rank_movement", "compare_values") and by:
+        steps["rank"] = {"metrics": [m], "by": [by], "filters": {**filters, per: int(year)}, "order_by": m}
+    names = list(steps)
+    got = dict(zip(names, fetch([steps[n] for n in names])))
+    series = sorted((str(y)[:4], v) for y, v in rows_of(got.get("series"), [per], m))
+    at = dict(series)
+    blocks: dict = {}
+    trend = year_trend_block(series, year, label, cell, unit, fmt, partial)
+    if trend:
+        blocks["trend"] = trend
+        blocks["table"] = year_table_block(trend)
+    if "breakdown" in got and at.get(year):
+        col = steps["breakdown"]["by"][0]
+        idx = index_block([(n, v) for n, v in rows_of(got["breakdown"], [col], m)], plain(col), at[year], cell, unit, fmt,
+                          year_ago=at.get(str(int(year) - 1)))
+        if idx:
+            blocks["index"] = idx
+    if "rank" in got:
+        rk = rank_block([(n, v) for n, v in rows_of(got["rank"], [by], m)], plain(by), unit, fmt)
+        if rk:
+            blocks["rank"] = rk
+            lead = fetch([{"metrics": [m], "by": [per], "filters": {**filters, by: [rk["leader"]["name"]]}}])[0]
+            lt = year_trend_block(sorted((str(y)[:4], v) for y, v in rows_of(lead, [per], m)), year, label,
+                                  short(rk["leader"]["name"]), unit, fmt, partial)
+            if lt:
+                blocks["leader_trend"] = lt
+    if kind == "why" and explain:
+        bridge, mix = bridge_blocks({**explain, "total_before": at.get(str(explain["before"])[:4], explain.get("total_before")),
+                                     "total_after": at.get(str(explain["now"])[:4], explain.get("total_after"))}, unit, fmt)
+        if bridge:
+            blocks["bridge"], blocks["mix"] = bridge, mix
+    if not blocks:
+        return None
+    prior = str(int(year) - 1)
+    comps = ([{"basis": "YoY", "month": prior, "value": at[prior], "change": at[year] - at[prior], "pct": pct(at[year], at[prior])}]
+             if kind != "why" and at.get(year) is not None and at.get(prior) is not None else [])
+    if kind == "why" and explain:
+        head = {"before": {"month": prior, "value": at.get(prior)}, "after": {"month": year, "value": at.get(year)}}
+        value = at.get(year)
+    elif "rank" in blocks:
+        value, head = blocks["rank"]["leader"]["value"], {"leader": blocks["rank"]["leader"]["name"]}
+    else:
+        value, head = at.get(year), {}
+    return {"kind": kind, "metric": m, "label": label, "unit": unit, "format": fmt, "cell": cell, "filters": filters,
+            "month": year, "grain": "year", **({"through": partial} if partial else {}), "value": value, **head,
+            "comparisons": comps, "blocks": blocks}
+
+
 def summary(card: dict) -> str:
     """The card's numbers for the answer writer, so the answer cites what the page draws."""
     if not card:
         return ""
     unit, fmt, lines = card["unit"], card.get("format"), []
+    if card.get("grain") == "year":
+        lines.append(f"These are yearly figures: name the year ({card['month']}), never a month"
+                     + (f"; {card['month']} runs only through {card['through']}, so say it is a part year" if card.get("through") else ""))
     for c in card.get("comparisons") or []:
         lines.append(f"{card['label']} in {card['cell']}, {month_name(c['month'])}: {say(c['value'], unit, fmt)} "
                      f"({say_pct(c['pct'])} {c['basis']} to {month_name(card['month'])})")
