@@ -63,3 +63,23 @@ def test_a_json_log_line_has_its_fields_and_the_span_it_was_written_in(spans, mo
     line = json.loads(buf.getvalue())
     assert line["msg"] == "answered" and line["path"] == "fast" and line["seconds"] == 3.1
     assert len(line["trace_id"]) == 32 and line["trace_id"] == f"{spans.get_finished_spans()[0].context.trace_id:032x}"
+
+
+def test_the_steps_of_a_compute_run_inside_its_span(tmp_path, monkeypatch, spans):
+    from test_bijev import fast_orch
+    orch, kit, _ = fast_orch(tmp_path, monkeypatch)
+    from insurance_context import bi_agent
+    real = bi_agent.BIToolkit.measure
+
+    def traced(self, *a, **kw):  # stands in for an engine query: a span opened where the step runs
+        with telemetry.span("engine.query"):
+            return real(self, *a, **kw)
+    monkeypatch.setattr(bi_agent.BIToolkit, "measure", traced)
+
+    async def run():
+        return [line async for line in orch.stream("Which state has the highest Total PMPM?")]
+    asyncio.run(run())
+    done = spans.get_finished_spans()
+    compute = next(s for s in done if s.name == "tool.compute")
+    queries = [s for s in done if s.name == "engine.query" and s.context.trace_id == compute.context.trace_id]
+    assert queries and all(q.parent.span_id == compute.context.span_id for q in queries)  # (the warm-up's are their own)

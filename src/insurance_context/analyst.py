@@ -236,7 +236,10 @@ class Analyst:
         first = t.get("n", 0) + 1
         t["n"] = first + len(steps) - 1
         with ThreadPoolExecutor(AT_ONCE) as pool:
-            done = list(pool.map(lambda s: contextvars.copy_context().run(self._one, s), steps))
+            # each step runs in a copy of the caller's context (its span, whose conversation it is), taken here: a copy
+            # taken in the worker would be the worker's own, empty one
+            ctxs = [contextvars.copy_context() for _ in steps]
+            done = list(pool.map(lambda cs: cs[0].run(self._one, cs[1]), zip(ctxs, steps)))
         shown = [i for i, s in enumerate(steps) if s.get("show")] or [len(steps) - 1]
         with self._lock:
             for i in [i for i in range(len(done)) if i not in shown] + shown:  # the page draws the last kept
@@ -296,7 +299,8 @@ class Analyst:
                 return None
         tries = [[c] for c in scope] + ([list(scope)] if len(scope) > 1 else [])
         with ThreadPoolExecutor(AT_ONCE) as pool:
-            got = list(pool.map(has, tries))
+            ctxs = [contextvars.copy_context() for _ in tries]  # the caller's span and conversation, as in compute
+            got = list(pool.map(lambda ct: ct[0].run(has, ct[1]), zip(ctxs, tries)))
         alone = [f"{c} = {scope[c]}" for c, ok in zip(scope, got) if ok]  # the first len(scope) tries drop one each
         if alone:
             return f" · it has numbers without the owner's {' or without '.join(alone)}"
