@@ -67,7 +67,7 @@ How to work:
 
 How to answer: two to four sentences for the actuarial and medical-economics team, in payer terms (PMPM, member
 months, utilization per 1,000, unit cost, ALOS, MLR, risk-adjusted PMPM, trend, mix). Lead with the metric, the cell
-and the incurred month (September 2026). Quantify a change in absolute and percent terms, and attribute it to
+and the incurred month, written out (the month the results show, as "<Month> <year>"). Quantify a change in absolute and percent terms, and attribute it to
 utilization, unit cost or mix when the drivers are given. Use only figures in the results; never state a share,
 significance, cause, seasonality or claims completion the results do not give. Figures with units: PMPM to two
 decimals, percents to one. No filler or editorializing, and no reference to the chart, the table or what is shown.
@@ -371,7 +371,7 @@ Content
 - Use only figures in the results; derive nothing you cannot compute from them (a difference or a percent change of
   two given figures is fine). If a result is empty or refused, state what that means for the question.
 - Lead with the finding: the metric, the cell (state, line of business, plan, cohort) and the incurred month
-  (September 2026). Two to four sentences and at most six figures in all, however many rows the results hold: an
+  (the month the results show, written out as "<Month> <year>"). Two to four sentences and at most six figures in all, however many rows the results hold: an
   analyst summarizes, never recites. A ranking: the top, the next, the gap, and the bottom only if it matters. A
   trend: where it ended, against the prior month and a year earlier, and the 12-month high and low; never month by
   month. With no cell filter the figures are for the total book of business: say "total book", never invent a cohort

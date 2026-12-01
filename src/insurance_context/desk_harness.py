@@ -139,7 +139,7 @@ itself starts from nothing: no metric, column or filter of the previous form com
 _SAY = """Write the answer to the question from the results, for the actuarial and medical-economics team, in payer terms (PMPM,
 member months, utilization per 1,000, unit cost, ALOS, MLR, risk-adjusted PMPM, trend, mix). The number is already on screen above
 your words, so add what it means: two to three precise sentences, all figures taken from the results, PMPM to two decimals and
-percents to one. Name the cell and the incurred month (September 2026). A ratio or rate reads as a percent. Say which metric a
+percents to one. Name the cell and the incurred month the results show, written out ("<Month> <year>"). A ratio or rate reads as a percent. Say which metric a
 result is if the question was loose. Quantify a change in absolute and percent terms, and attribute it to utilization, unit cost
 or mix when the drivers are given. Never state a share, significance, seasonality or claims completion the results do not give. No
 filler or editorializing. "Already known" is what this conversation found earlier: use it to connect or compare, and
