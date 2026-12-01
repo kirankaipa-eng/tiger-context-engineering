@@ -177,7 +177,11 @@ function offersOf(answer: string): { body: string; offers: string[] } {
   if (tail) answer = `${whole.slice(0, whole.length - lastPara.length)}${tail[1]}\n${tail[2]}`;
   const paras = answer.trim().split(/\n+/), last = paras.at(-1)?.trim() ?? "", m = last.match(OFFER);
   if (!m || paras.length < 2) return { body: answer, offers: [] };
-  const offers = m[1].split(/,(?!\d)\s*(?:or\s+)?|\s+or\s+/).map((x) => x.replace(/^(a|an|the)\s+/i, "").replace(/[.?]$/, "").trim()).filter((x) => x.length > 3);
+  // a comma or "or" inside a quoted measure name ("Medical PMPM, net paid") is part of the name, not a list
+  const quoted: string[] = [];
+  const masked = m[1].replace(/"[^"]*"|“[^”]*”/g, (q) => `\u0000${quoted.push(q) - 1}\u0000`);
+  const offers = masked.split(/,(?!\d)\s*(?:or\s+)?|\s+or\s+/).map((x) => x.replace(/\u0000(\d+)\u0000/g, (_, i) => quoted[Number(i)])
+    .replace(/^(a|an|the)\s+/i, "").replace(/[.?]$/, "").trim()).filter((x) => x.length > 3);
   // what comes before the offer stays exactly as written: a table in it is lines that belong together
   const text = answer.trimEnd();
   return offers.length ? { body: text.slice(0, text.lastIndexOf("\n")).trimEnd(), offers: offers.slice(0, 3) } : { body: answer, offers: [] };

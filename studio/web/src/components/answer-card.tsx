@@ -166,7 +166,7 @@ function DotLine({ rows, at, unit, y0, max, min = 0, W, L, R, refLabel }: { rows
     <g>
       <line x1={L} x2={W - R} y1={y0} y2={y0} style={{ stroke: C.rule }} strokeWidth="2" />
       {/* the reference's label sits above the row of labels over the line, so the two never meet */}
-      {at !== undefined && <><line x1={x(at)} x2={x(at)} y1={y0 - 66} y2={y0 + 30} style={{ stroke: C.ink }} strokeWidth="1.5" strokeDasharray="4 3" />
+      {at !== undefined && <><line x1={x(at)} x2={x(at)} y1={y0 - 66} y2={y0 + 12} style={{ stroke: C.ink }} strokeWidth="1.5" strokeDasharray="4 3" />
         <text x={x(at)} y={y0 - 72} textAnchor="middle" style={T(12.5, 700, C.ink)}>{refLabel} {say(at, unit)}</text></>}
       {sorted.map((r, i) => {
         const top = sorted.length - 1 === i, dy = rowsAt[i];
