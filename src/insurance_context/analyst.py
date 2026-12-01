@@ -355,6 +355,7 @@ class _Fast:
 
     def __init__(self, a: "Analyst", folder):
         self.a, self.folder, self._loaded, self._reader = a, folder, None, None
+        self.memory: dict[str, dict] = {}  # conversation -> its last answer's question, reading and offer
 
     def reader(self):
         """The Jev reader, reloaded when the contract or the capture changes; None when off."""
@@ -415,7 +416,10 @@ class _Fast:
         from . import llm
         rules = METHOD.split("How to answer:", 1)[1]
         system = ("You are a health-plan analyst. Answer only from the results given; never state a number that is not "
-                  "in them. If a result is empty or refused, say what it says.\nHow to answer:" + rules
+                  "in them. If a result is empty or refused, say what it says. Never remark on what is or is not shown. "
+                  "Always end with exactly one offer of one next step, as a question that begins 'Would you like', naming "
+                  "the measure and the slice (for example: Would you like what is driving Rx PMPM in Texas?): the user "
+                  "may answer it with just 'yes'.\nHow to answer:" + rules
                   + "\n" + insurance.SAY + "\n\n" + self.a.facts())
         prompt = (f"Question: {message}\nRead as: {r.said(self.a.labels())}\n\nResults:\n\n" + "\n\n".join(results))
         return llm.complete(prompt, system=system, model=os.environ.get("ANALYST_ANSWER_MODEL", "gpt-5.4"), timeout=120).strip()
@@ -489,9 +493,10 @@ def install(kit, folder=None):
         async def stream(message, session_id="default", **kw):
             t = {"calls": 0, "start": time.monotonic(), "n": 0, "tools": [], "steps": [], "answer": ""}
             TURN.set(t)
+            reading = None
             try:
                 if (reader := jev.reader()) is not None:
-                    reading = await reader.read(message)
+                    reading = await reader.read(message, previous=jev.memory.get(session_id))
                     t["steps"].append((time.monotonic() - t["start"], "jev", {"question": message},
                                        reading.said(a.labels()) if reading.decided else f"falls back: {reading.why}"))
                     if reading.decided:
@@ -508,6 +513,12 @@ def install(kit, folder=None):
                         t["answer"] = d.get("answer") or (f"error: {d.get('message')}" if d.get("message") else t["answer"])
                     yield line
             finally:
+                if jev.folder is not None:  # what the next message may follow up on: this answer's reading and its offer
+                    from .bijev import offer_of, reading_of_steps
+                    shown = [s for _, name, given, _ in t["steps"] if name == "compute" for s in (given or {}).get("steps", [])]
+                    jev.memory[session_id] = {"question": message, "offer": offer_of(t["answer"]),
+                                              "reading": reading.plain() if reading is not None and reading.decided
+                                              else reading_of_steps(shown, a._latest)}
                 print(f"[analyst] {time.monotonic() - t['start']:.1f}s, {t['calls']} tool calls: {', '.join(t['tools']) or 'none'}",
                       file=sys.stderr, flush=True)
                 if os.environ.get("DESK_TRACE", "on").lower() != "off":

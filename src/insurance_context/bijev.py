@@ -46,6 +46,16 @@ PERIODS = {
     "year_to_date": "this year so far (this year, YTD)",
     "all": "all time, or no period applies",
 }
+CHANGES = {  # what a follow-up changes in the previous answer
+    "value": "names one particular value to look at instead: a state, plan, line of business, drug, provider or other "
+             "member of a column (what about Texas?, and Medicaid?, for Gold HMO)",
+    "measure": "asks for another measure the same way (same for Rx PMPM, and inpatient?)",
+    "period": "asks for another period (and a year ago?, last month instead)",
+    "breakdown": "asks to split the answer by a different column, naming the column, not a value (by plan instead, "
+                 "broken down by age band)",
+    "new": "a new question that stands on its own",
+    "decline": "declines or closes (no thanks, that's all)",
+}
 NONE = "none"
 PAIR = 0.95  # rank and movement together at least this: "where is it highest, and how has it moved"
 _GEOGRAPHY = re.compile(r"\[(State|Region|Geography|Territory|Market)\]$", re.I)
@@ -92,6 +102,12 @@ def skeleton(analyst) -> dict:
                 and not _TIME_VARIANT.search(k) and not _SEGMENT.search(k)}
     headline = [k for k in re.findall(r"^- ([a-z0-9_]+)", analyst.prompt(), re.M) if k in measures]
     columns = {c: {"values": [str(x) for x in (v or [])[:10]]} for c, v in sorted((analyst._values or {}).items())}
+    for k in measures:  # the columns each measure can be broken down by (calibration asks only those)
+        try:
+            reach = {c.split(":")[0] for c in layer.columns_for([k])}
+        except Exception:  # noqa: BLE001 - a measure whose rows reach nothing gets none
+            reach = set()
+        measures[k]["by"] = [c for c in columns if c in reach]
     return {"measures": measures, "columns": columns, "headline": list(dict.fromkeys(headline))}
 
 
@@ -149,6 +165,36 @@ def _noun(column: str) -> str:
     return re.sub(r"\s+", " ", column.split("[")[-1].rstrip("]")).lower()
 
 
+def followups(sk: dict, measures: int = 6) -> list[dict]:
+    """Follow-up checks: a previous answer (a ranking by the model's geography) and messages that change one thing,
+    accept its offer or decline it, each with its answer known by construction."""
+    geo = geography(sk["columns"])
+    others = [c for c in sk["columns"] if c != geo and len(sk["columns"][c]["values"]) >= 2]
+    if not geo or len(sk["columns"][geo]["values"]) < 2:
+        return []
+    code = sk["columns"][geo]["values"][0]
+    name = next((n.title() for n, c in STATES.items() if c == code), code)
+    picks = (sk["headline"] or list(sk["measures"]))[:measures]
+    out = []
+    for i, m in enumerate(picks):
+        label, other = sk["measures"][m]["label"], picks[(i + 1) % len(picks)]
+        prev = {"question": f"Which {_noun(geo)} has the highest {label}?",
+                "reading": {"kind": "rank", "measure": m, "by": geo, "period": "latest_month", "filters": {}},
+                "offer": f"Would you like what is driving {label} in {name}?"}
+        out += [{"q": f"what about {name}?", "previous": prev, "kind": "level", "measure": m, "by": NONE,
+                 "filters": {geo: [code]}},
+                {"q": f"same for {sk['measures'][other]['label']}", "previous": prev, "kind": "rank", "measure": other,
+                 "by": geo},
+                {"q": "yes please", "previous": prev, "kind": "why", "measure": m, "filters": {geo: [code]}},
+                {"q": "no thanks, that's all", "previous": prev, "kind": "other"}]
+        mine = [c for c in others if c in (sk["measures"][m].get("by") or others)]
+        if mine:
+            col = mine[i % len(mine)]
+            out.append({"q": f"break that down by {_noun(col)} instead", "previous": prev, "kind": "rank", "measure": m,
+                        "by": col})
+    return out
+
+
 def calibration_set(sk: dict, model: str | None, measures: int = 12) -> list[dict]:
     """Questions made from the model, each with its answer known by construction; the LLM rewords each in an
     analyst's words, keeping the answer."""
@@ -156,7 +202,8 @@ def calibration_set(sk: dict, model: str | None, measures: int = 12) -> list[dic
     cols = [c for c in sk["columns"] if len(sk["columns"][c]["values"]) >= 2]
     out = []
     for i, m in enumerate(picks):
-        label, col = sk["measures"][m]["label"], cols[i % len(cols)] if cols else None
+        mine = [c for c in cols if c in (sk["measures"][m].get("by") or cols)]  # a breakdown the measure has
+        label, col = sk["measures"][m]["label"], mine[i % len(mine)] if mine else None
         out += [{"q": f"What is our {label}?", "kind": "level", "measure": m, "by": NONE, "period": "latest_month"},
                 {"q": f"Why did {label} change last month?", "kind": "why", "measure": m, "by": NONE,
                  "period": "last_vs_prior_month"},
@@ -175,13 +222,15 @@ def calibration_set(sk: dict, model: str | None, measures: int = 12) -> list[dic
                     {"q": f"Where is {label} highest, and how has it moved?", "kind": "rank_movement", "measure": m,
                      "by": geo}]
     out += [{"q": q, "kind": "other"} for q in ("thanks", "hello there", "that's great, thank you")]
+    out += followups(sk)
     if model:
+        own = [(i, c) for i, c in enumerate(out) if "previous" not in c]  # follow-ups keep their exact words
         prompt = ("Reword each question as a health plan analyst would ask it in chat, keeping exactly its meaning "
                   "(the same measure, breakdown and period). Return only a JSON object {index: question}.\n"
-                  + json.dumps({str(i): c["q"] for i, c in enumerate(out)}))
+                  + json.dumps({str(i): c["q"] for i, c in own}))
         try:
             got = _json_object(llm.complete(prompt, system="You rewrite questions faithfully.", model=model, timeout=300))
-            out += [{**c, "q": str(got[str(i)])} for i, c in enumerate(list(out)) if str(i) in got]
+            out += [{**c, "q": str(got[str(i)])} for i, c in own if str(i) in got]
         except Exception as e:  # noqa: BLE001 - the templates alone still calibrate
             print(f"[jev] rewording skipped: {e}", file=sys.stderr)
     return out
@@ -202,6 +251,10 @@ class Reading:
     why: str = ""  # why it falls back
     ms: int = 0
     confidence: float = 0.0  # the lowest probability among the decisions the reading rests on
+    via: str = ""  # "offer" (accepted the last offer) or "follow-up: <change>"
+
+    def plain(self) -> dict:
+        return {"kind": self.kind, "measure": self.measure, "by": self.by, "period": self.period, "filters": self.filters}
 
     def said(self, labels: dict) -> str:
         parts = [labels.get(self.measure, self.measure)] if self.measure else []
@@ -210,7 +263,8 @@ class Reading:
         if self.filters:
             parts.append(", ".join(f"{c} = {v}" for c, v in self.filters.items()))
         parts.append(self.period.replace("_", " "))
-        return f"{self.kind}: " + ", ".join(parts) + f" (Jev {self.confidence:.2f})"
+        lead = f"{self.via}, " if self.via else ""
+        return f"{lead}{self.kind}: " + ", ".join(parts) + f" (Jev {self.confidence:.2f})"
 
 
 def _words(t: str) -> set[str]:
@@ -245,7 +299,7 @@ class Reader:
             return None
         return cls(c, getattr(analyst, "_values", None) or {})
 
-    def questions(self, q: str) -> dict:
+    def questions(self, q: str, previous: dict | None = None) -> dict:
         from typesafe_sdk import Choice, Noul
         d = self.c["descriptions"]
         qw = _words(q)
@@ -266,21 +320,44 @@ class Reader:
                                     criteria={"true": "It asks how it moved, changed, trended, grew or fell, or compares to an "
                                                       "earlier period, alone or beside another ask.",
                                               "false": "It asks only for a value, a ranking or a definition, with no change "
-                                                       "over time."})}
+                                                       "over time."})} | self._follow(previous)
 
-    async def ask(self, q: str, client=None) -> dict:
-        """Jev's probabilities for the four choices: {decision: {option: p}}."""
-        from typesafe_sdk import AsyncTypeSafeClient
-        client = client or AsyncTypeSafeClient()
-        r = await client.system_one({"question": q, "latest_month_with_data": self.c.get("latest", "")}, self.questions(q),
-                                    model=os.environ.get("JEV_MODEL") or None)
-        out = {k: dict(r.answers[k].probabilities) for k in ("kind", "measure", "by", "period")}
-        out["asks_where"] = {"true": float(r.answers["asks_where"].noul)}
-        out["asks_change"] = {"true": float(r.answers["asks_change"].noul)}
+    def _follow(self, previous: dict | None) -> dict:
+        """With a previous answer: what the message changes in it, and whether it accepts the offer it made."""
+        from typesafe_sdk import Choice, Noul
+        if not previous:
+            return {}
+        out = {"change": Choice(instructions="Against the previous answer, what does this message ask for?", criteria=CHANGES)}
+        if previous.get("offer"):
+            out["accepts_offer"] = Noul(instructions="Does the message accept the offer the previous answer made?",
+                                        criteria={"true": "It says yes, sure, please, go ahead, or asks for what was offered.",
+                                                  "false": "It declines, or asks for something else."})
         return out
 
-    def named(self, q: str) -> dict:
-        """Values the question names, matched against the columns' values in code: {column: [values]}."""
+    async def ask(self, q: str, client=None, previous: dict | None = None) -> dict:
+        """Jev's probabilities: {decision: {option: p}}; with a previous answer, also what the message changes."""
+        from typesafe_sdk import AsyncTypeSafeClient
+        client = client or AsyncTypeSafeClient()
+        state = {"question": q, "latest_month_with_data": self.c.get("latest", "")}
+        if previous:
+            state["previous_answer"] = {k: previous.get(k) for k in ("question", "reading", "offer") if previous.get(k)}
+            prev = previous.get("reading") or {}
+            cols = [c for c in [prev.get("by"), *(prev.get("filters") or {})] if c and c in self.values]
+            if cols:  # the values of the columns the previous answer used: "Texas" is one of them
+                state["previous_answer"]["values_of"] = {c: [str(v) for v in self.values[c][:20]] for c in dict.fromkeys(cols)}
+        r = await client.system_one(state, self.questions(q, previous), model=os.environ.get("JEV_MODEL") or None)
+        out = {k: dict(r.answers[k].probabilities) for k in ("kind", "measure", "by", "period")}
+        for k in ("asks_where", "asks_change", "accepts_offer"):
+            if k in r.answers:
+                out[k] = {"true": float(r.answers[k].noul)}
+        if "change" in r.answers:
+            out["change"] = dict(r.answers["change"].probabilities)
+        return out
+
+    def named(self, q: str, prefer: str | None = None) -> dict:
+        """Values the question names, matched against the columns' values in code: {column: [values]}. A value found
+        in several columns (OK: a member's state and a provider's) goes to the geography or to `prefer` (the column
+        the previous answer used); otherwise it is left out, as unclear."""
         low, out = f" {q.lower()} ", {}
         for col, vals in self.values.items():
             hit = []
@@ -293,11 +370,27 @@ class Reader:
                         if re.search(rf"(?<![a-z]){name}(?![a-z])", low) and code in map(str, vals)]
             if hit and len(hit) < len(vals):
                 out[col] = list(dict.fromkeys(hit))
-        return out
+        seen: dict[str, list[str]] = {}
+        for col, vs in out.items():
+            for v in vs:
+                seen.setdefault(str(v).lower(), []).append(col)
+        for v, cols in seen.items():
+            if len(cols) > 1:
+                keep = self.geography if self.geography in cols else prefer if prefer in cols else None
+                for c in cols:
+                    if c != keep:
+                        out[c] = [x for x in out[c] if str(x).lower() != v]
+        return {c: vs for c, vs in out.items() if vs}
 
-    def decide(self, q: str, probs: dict, cut: float | None = None) -> Reading:
+    def decide(self, q: str, probs: dict, cut: float | None = None, previous: dict | None = None,
+               offer_probs: dict | None = None) -> Reading:
         """The rules on Jev's probabilities (docs/powerbi/JEV_SPEC.md, "Per question")."""
         cut = self.cut if cut is None else cut
+        if previous and "change" in probs:
+            got = self._followed(q, probs, cut, previous, offer_probs)
+            if got is not None:
+                return got
+        probs = {k: v for k, v in probs.items() if k not in ("change", "accepts_offer")}
         where = float((probs.get("asks_where") or {}).get("true", 0.0))
         change = (probs.get("asks_change") or {}).get("true")  # None: not asked (an older contract's answers)
         probs = {k: v for k, v in probs.items() if k not in ("asks_where", "asks_change")}
@@ -319,7 +412,7 @@ class Reader:
             r.why = f"the kind of question is unclear ({top['kind'][0]} {top['kind'][1]:.2f})"
             return r
         r.measure = top["measure"][0]
-        r.filters = self.named(q)
+        r.filters = self.named(q, prefer=top["by"][0] if top["by"][0] != NONE else None)
         r.by = top["by"][0] if top["by"][1] >= cut or not r.filters else NONE
         if r.by == NONE and where >= cut and self.geography and self.geography not in r.filters:
             r.by, top["by"] = self.geography, (self.geography, where)  # "where" is the model's geography
@@ -339,16 +432,111 @@ class Reader:
         r.confidence = round(min([top["kind"][1], *(p for _, p in scored.values())]), 2)
         return r
 
-    async def read(self, q: str, client=None) -> Reading:
+    def _followed(self, q: str, probs: dict, cut: float, previous: dict, offer_probs: dict | None) -> Reading | None:
+        """A message read against the previous answer, or None when it is a new question (read as any other)."""
+        acc = (probs.get("accepts_offer") or {}).get("true")
+        if previous.get("offer") and acc is not None and acc >= cut:
+            if not offer_probs:
+                return Reading(q, why="accepts the offer, which was not read")
+            r = self.decide(offer_question(previous["offer"]), offer_probs, cut)
+            r.question, r.via = q, "the offer accepted"
+            r.confidence = round(min(r.confidence, acc), 2) if r.decided else r.confidence
+            return r
+        change, p = max(probs["change"].items(), key=lambda x: x[1])
+        if change == "new" and p >= cut:
+            return None
+        if p < cut:
+            return Reading(q, kind="follow_up", why=f"unsure what it asks of the previous answer ({change} {p:.2f})")
+        if change == "decline":
+            return Reading(q, kind="other", why="declines or closes: the planner replies")
+        prev = previous.get("reading")
+        if not prev:
+            return Reading(q, kind="follow_up", why="a follow-up to an answer the planner gave (no reading to change)")
+        r = Reading(q, kind=prev["kind"], measure=prev["measure"], by=prev["by"], period=prev["period"],
+                    filters=dict(prev.get("filters") or {}), via=f"follow-up ({change})")
+        top = {k: max(v.items(), key=lambda x: x[1]) for k, v in probs.items() if k in ("measure", "by", "period")}
+        used = [p]
+        if change == "value":
+            named = self.named(q, prefer=next(iter(r.filters), r.by if r.by != NONE else None))
+            if not named:
+                r.why = "names no value found in the data"
+                return r
+            r.filters = {c: v for c, v in r.filters.items() if c not in named} | named
+            if r.by in named and r.kind in ("rank", "rank_movement"):
+                r.kind, r.by = "level", NONE  # "what about Texas" after a ranking of states: Texas's value
+        elif change == "measure":
+            (m, pm) = top["measure"]
+            if pm < cut:
+                r.why = f"not sure which measure ({m} {pm:.2f})"
+                return r
+            r.measure, used = m, used + [pm]
+        elif change == "period":
+            (per, pp) = top["period"]
+            if pp < cut or per == "all":
+                r.why = f"not sure which period ({per} {pp:.2f})"
+                return r
+            r.period, used = per, used + [pp]
+            if r.kind in ("rank", "level") and per in ("vs_year_ago", "last_vs_prior_month", "trend_12m"):
+                r.kind = "rank_movement" if r.kind == "rank" else "movement"
+        elif change == "breakdown":
+            (b, pb) = top["by"]
+            if pb < cut or b == NONE:
+                r.why = f"not sure what to break it down by ({b} {pb:.2f})"
+                return r
+            r.by, used = b, used + [pb]
+        r.decided, r.confidence = True, round(min(used), 2)
+        return r
+
+    async def read(self, q: str, client=None, previous: dict | None = None) -> Reading:
         t = time.monotonic()
         try:
-            probs = await self.ask(q, client)
+            probs = await self.ask(q, client, previous)
+            offer_probs = None
+            if previous and previous.get("offer") and (probs.get("accepts_offer") or {}).get("true", 0) >= 0.5:
+                offer_probs = await self.ask(offer_question(previous["offer"]), client)
         except Exception as e:  # noqa: BLE001 - Jev down or refused: the planner answers
             return Reading(q, why=f"Jev did not answer ({type(e).__name__}: {str(e)[:120]})",
                            ms=int((time.monotonic() - t) * 1000))
-        r = self.decide(q, probs)
+        r = self.decide(q, probs, previous=previous, offer_probs=offer_probs)
         r.ms = int((time.monotonic() - t) * 1000)
         return r
+
+
+def reading_of_steps(steps: list[dict], latest: str | None) -> dict | None:
+    """The reading of an answer the planner gave, from the step it showed: what a follow-up can change."""
+    if not steps:
+        return None
+    step = next((x for x in steps if x.get("show")), steps[0])
+    if not step.get("metrics"):
+        return None
+    by = [b for b in step.get("by") or [] if ":" not in b]
+    per = [b for b in step.get("by") or [] if ":" in b]
+    filters, period = {}, "latest_month"
+    for c, v in (step.get("filters") or {}).items():
+        vs = v if isinstance(v, list) else [v]
+        if ":" not in c:
+            filters[c] = vs
+        elif latest and c.endswith(":month"):
+            for name in ("last_vs_prior_month", "vs_year_ago", "trend_12m", "year_to_date"):
+                if sorted(map(str, vs)) == months(name, latest):
+                    period = name
+    kind = "rank" if step.get("order_by") else "movement" if per else "level"
+    return {"kind": kind, "measure": str(step["metrics"][0]).split(":")[-1], "by": by[0] if by else NONE,
+            "period": period, "filters": filters}
+
+
+def offer_question(offer: str) -> str:
+    """An answer's closing offer as the question it offers: "Would you like what is driving X?" -> "What is driving X?"."""
+    q = re.sub(r"^\s*(would you like( me)?( to)?( see| look at| know| dig into| explore)?|shall i( show)?|do you want( to see)?)\s+",
+               "", offer.strip(), flags=re.I)
+    return (q[:1].upper() + q[1:]) if q else offer
+
+
+def offer_of(answer: str) -> str | None:
+    """The offer an answer closes with (a last sentence asking whether to go on), or None."""
+    tail = re.findall(r"[^.!?\n]*\?", answer or "")
+    last = tail[-1].strip() if tail else ""
+    return last if re.match(r"(would you like|shall i|do you want)", last, re.I) else None
 
 
 # ------------------------------------------------------------------ the steps
@@ -422,7 +610,10 @@ async def _answers(reader: Reader, cases: list[dict], client=None, at_once: int 
 
     async def one(c):
         async with sem:
-            return await reader.ask(c["q"], client)
+            prev = c.get("previous")
+            p = await reader.ask(c["q"], client, prev)
+            op = await reader.ask(offer_question(prev["offer"]), client) if prev and prev.get("offer") else None
+            return p, op
     return await asyncio.gather(*(one(c) for c in cases))
 
 
@@ -432,10 +623,10 @@ def calibrate(reader: Reader, cases: list[dict], probs: list[dict]) -> dict:
     for cut in CUTS:
         decided = wrong = 0
         misses = []
-        for c, p in zip(cases, probs):
-            r = reader.decide(c["q"], p, cut)
+        for c, (p, op) in zip(cases, probs):
+            r = reader.decide(c["q"], p, cut, c.get("previous"), op)
             if c["kind"] == "other":
-                ok_fallback = r.kind in ("other", "follow_up")
+                ok_fallback = not r.decided
                 wrong += not ok_fallback
                 if not ok_fallback:
                     misses.append(c["q"])
@@ -445,7 +636,8 @@ def calibrate(reader: Reader, cases: list[dict], probs: list[dict]) -> dict:
             decided += 1
             bad = r.kind != c["kind"] or r.measure != c["measure"] or \
                 ("by" in c and c["by"] != NONE and r.by != c["by"] and c["by"] not in r.filters) or \
-                ("period" in c and r.period != c["period"])
+                ("period" in c and r.period != c["period"]) or \
+                ("filters" in c and any(sorted(map(str, r.filters.get(k, []))) != sorted(map(str, v)) for k, v in c["filters"].items()))
             if bad:
                 wrong += 1
                 misses.append(c["q"])

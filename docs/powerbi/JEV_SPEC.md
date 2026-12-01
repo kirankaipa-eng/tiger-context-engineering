@@ -84,3 +84,38 @@ Tests in `tests/test_bijev.py`. Jev itself is faked in unit tests; a live test r
 4. Each kind's steps are as in the table, and their numbers equal the planner's steps for the same reading.
 5. With `ANALYST_PLANNER=jev`, a question the contract decides streams the same event types as today, with one LLM
    call, and a question it does not decide runs today's planner unchanged.
+
+## Follow-ups (the previous answer)
+
+The analyst keeps, per conversation, its last answer's question, reading and closing offer. When the fast path
+answered, the reading is Jev's. When the planner did, the reading is derived from the step it showed (measure,
+breakdown, filters, period), so a planner answer does not break the chain. The answer writer always closes with
+one offer, "Would you like …?", which the user may answer "yes".
+
+**State:** the next message is read with the previous answer:
+- its question;
+- its reading;
+- its offer;
+- the values of the columns it used (`values_of`: "Texas" is one of `Member[State]`'s).
+
+**Two more questions:**
+- yes/no: does the message accept the offer?
+- `change`: what the message asks of the previous answer: another `value`, `measure`, `period` or `breakdown`, a
+  `new` question, or a `decline`.
+
+**Rules:**
+- **The offer accepted (at or above the cut-off):** the offer is read as its own question ("Would you like what is
+  driving X in OK?" is "What is driving X in OK?"), with that reading's rules and confidence.
+- **`new`:** the message is read as any other question.
+- **`value`, `measure`, `period`, `breakdown`:** the previous reading with that one thing changed.
+  - **A value:** named values come from code. A value that was the breakdown turns a ranking into that value's level.
+  - **A measure, a period, a breakdown:** Jev's choice for it must clear the cut-off. A movement period turns a
+    ranking into `rank_movement`.
+- **`decline`, an unsure change, or a follow-up to an answer with no reading:** goes to the planner.
+
+**A value that matches several columns** (OK: a member's state and a provider's) goes to the model's geography, else
+to the column the previous answer used. Otherwise it is left out as unclear.
+
+**Calibration:** follow-up checks, made from a ranking by the geography. Each takes one of: "what about `<value>`",
+"same for `<measure>`", "break that down by `<column>` instead", "yes please" to its offer, "no thanks". They keep their
+exact words, and count in the cut-off like every other check.

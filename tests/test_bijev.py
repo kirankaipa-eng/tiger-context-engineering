@@ -53,7 +53,7 @@ def test_the_cutoff_is_the_lowest_with_no_wrong_decision(reader):
              {"q": "thanks", "kind": "other"}]
     ps = [probs(), probs(kind=("rank", 0.99), measure=("total_pmpm", 0.72), by=("Member[State]", 0.9)),  # wrong, at 0.72
           probs(kind=("other", 0.99))]
-    cal = calibrate(reader, cases, ps)
+    cal = calibrate(reader, cases, [(p, None) for p in ps])
     assert cal["cutoff"] == 0.75 and cal["coverage"] == 0.5
     row = {r["cutoff"]: r for r in cal["table"]}
     assert row[0.7]["wrong"] == 1 and row[0.7]["misses"] == ["Which state has the highest Rx PMPM?"] and row[0.75]["wrong"] == 0
@@ -144,7 +144,7 @@ def test_a_decided_question_runs_on_the_fast_path_with_one_llm_call(tmp_path, mo
     calls = []
     monkeypatch.setattr(llm, "complete", lambda prompt, **kw: calls.append((prompt, kw)) or "Total PMPM was $500.")
 
-    async def fake_ask(self, q, client=None):
+    async def fake_ask(self, q, client=None, previous=None):
         return probs(kind=("rank", 0.99), by=("Member[State]", 0.95))
     monkeypatch.setattr(Reader, "ask", fake_ask)
     layer = BILayer.load(tmp_path)
@@ -197,3 +197,69 @@ def test_a_ranking_that_also_asks_how_it_moved_is_both_and_unsure_falls_back(rea
     assert reader.decide("Which state is highest on Total PMPM?", p).kind == "rank"
     p["asks_change"] = {"true": 0.5}
     assert "unsure whether it also asks how it moved" in reader.decide("Which state, Total PMPM?", p).why
+
+
+
+PREV = {"question": "Which state has the highest Total PMPM?", "offer": "Would you like what is driving Total PMPM in Illinois?",
+        "reading": {"kind": "rank", "measure": "total_pmpm", "by": "Member[State]", "period": "latest_month", "filters": {}}}
+
+
+def with_change(change, p=0.95, accepts=0.02, **kw):
+    out = probs(**kw)
+    out["change"] = {k: (p if k == change else (1 - p) / 5) for k in bijev.CHANGES}
+    out["accepts_offer"] = {"true": accepts}
+    return out
+
+
+def test_a_follow_up_changes_one_thing_in_the_previous_answer(reader):
+    r = reader.decide("what about Texas?", with_change("value"), previous=PREV)
+    assert r.decided and (r.kind, r.measure, r.by, r.filters) == ("level", "total_pmpm", NONE, {"Member[State]": ["TX"]})
+    assert r.via == "follow-up (value)"
+    r = reader.decide("same for Rx PMPM", with_change("measure", measure=("rx_pmpm", 0.97)), previous=PREV)
+    assert r.decided and (r.kind, r.measure, r.by) == ("rank", "rx_pmpm", "Member[State]")
+    r = reader.decide("break that down by plan instead", with_change("breakdown", by=("Member[Plan]", 0.9)), previous=PREV)
+    assert r.decided and r.by == "Member[Plan]"
+    r = reader.decide("and a year ago?", with_change("period", period=("vs_year_ago", 0.93)), previous=PREV)
+    assert r.decided and (r.kind, r.period) == ("rank_movement", "vs_year_ago")
+
+
+def test_yes_reads_the_offer_and_no_thanks_or_unsure_goes_to_the_planner(reader):
+    offer = probs(kind=("why", 0.99), period=("latest_month", 0.9))
+    r = reader.decide("yes", with_change("new", 0.5, accepts=0.97), previous=PREV, offer_probs=offer)
+    assert r.decided and (r.kind, r.measure, r.filters) == ("why", "total_pmpm", {"Member[State]": ["IL"]})
+    assert r.question == "yes" and r.via == "the offer accepted"
+    assert not reader.decide("no thanks", with_change("decline", 0.96), previous=PREV).decided
+    assert "unsure what it asks" in reader.decide("hmm", with_change("value", 0.5), previous=PREV).why
+    assert "planner gave" in reader.decide("what about Texas?", with_change("value"), previous={**PREV, "reading": None}).why
+    r = reader.decide("Which plan has the highest Rx PMPM?", with_change("new", 0.97, kind=("rank", 0.99),
+                      measure=("rx_pmpm", 0.95), by=("Member[Plan]", 0.9)), previous=PREV)
+    assert r.decided and (r.measure, r.by) == ("rx_pmpm", "Member[Plan]") and not r.via  # a new question, read as any
+
+
+def test_the_offer_becomes_its_question():
+    assert bijev.offer_question("Would you like what is driving Total PMPM in Illinois?") == "What is driving Total PMPM in Illinois?"
+    assert bijev.offer_of("Illinois is highest at 952.\n\nWould you like what is driving Total PMPM in Illinois?") == \
+        "Would you like what is driving Total PMPM in Illinois?"
+    assert bijev.offer_of("Illinois is highest at 952.") is None
+
+
+
+def test_an_answer_the_planner_gave_still_has_a_reading_to_follow_up_on():
+    steps = [{"metrics": ["base:total_pmpm"], "by": ["Member[State]"], "filters": {"Calendar[Date]:month": "2026-09",
+              "Member[Plan]": "Gold HMO"}, "order_by": "base:total_pmpm", "show": True},
+             {"metrics": ["rx_pmpm"], "by": ["Calendar[Date]:month"], "filters": {"Calendar[Date]:month": ["2025-09", "2026-09"]}}]
+    assert bijev.reading_of_steps(steps, "2026-09") == {"kind": "rank", "measure": "total_pmpm", "by": "Member[State]",
+                                                        "period": "latest_month", "filters": {"Member[Plan]": ["Gold HMO"]}}
+    assert bijev.reading_of_steps([steps[1]], "2026-09") == {"kind": "movement", "measure": "rx_pmpm", "by": NONE,
+                                                             "period": "vs_year_ago", "filters": {}}
+    assert bijev.reading_of_steps([], "2026-09") is None
+
+
+
+def test_a_value_in_two_columns_goes_to_the_geography_or_is_left_out():
+    vals = {"Member[State]": ["IL", "OK", "TX"], "Provider[Provider State]": ["IL", "OK"], "Member[Plan]": ["OK Plan", "Gold"]}
+    r = Reader({**CONTRACT, "descriptions": {**CONTRACT["descriptions"], "columns": {c: c for c in vals}}}, vals)
+    assert r.named("what is driving Rx PMPM in OK?") == {"Member[State]": ["OK"]}
+    r2 = Reader({**CONTRACT, "geography": None, "descriptions": {**CONTRACT["descriptions"], "columns": {"A[X]": "", "B[Y]": ""}}},
+                {"A[X]": ["Gold", "Silver"], "B[Y]": ["Gold", "Bronze"]})
+    assert r2.named("for Gold") == {} and r2.named("for Gold", prefer="B[Y]") == {"B[Y]": ["Gold"]}
