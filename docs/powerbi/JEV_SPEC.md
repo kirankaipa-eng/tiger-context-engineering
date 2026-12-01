@@ -13,8 +13,10 @@ question Jev is not sure of goes to today's planner, unchanged. Without the sett
 
 - **Options, from the capture by code.**
   - **Question kinds:** `level`, `rank`, `movement`, `why`, `definition`, `compare_values`, `follow_up`, `other`.
-  - **Measures:** every captured measure that is not hidden, a time variant (`_pm`, `_py`, `_yoy_pct`, ...) or a
-    segment copy (`_commercial`, `_medicaid`, ...). The period and the filters pick those.
+  - **Measures:** every captured measure that is not hidden, retired (`zz_…`, `…_old`), a time variant (`_pm`,
+    `_py`, `_yoy_pct`, ...) or a segment copy. A segment copy is another measure's key plus a suffix that at least
+    five measures share (`total_pmpm_hmo`, `rx_pmpm_government`); `admits_per_1_000` stays, three measures share
+    its suffix. The period and the filters pick those. plains-large: 236 captured, 38 options.
   - **Columns:** the analyst's columns, with up to ten of their values, plus `none`.
   - **Periods:** `latest_month`, `last_vs_prior_month`, `vs_year_ago`, `trend_12m`, `year_to_date`, `all`.
 - **Descriptions, by the LLM, once.** `gpt-5.4` writes one line per measure and column: what it is, then "Also
@@ -52,8 +54,16 @@ question Jev is not sure of goes to today's planner, unchanged. Without the sett
      State or Region column, found by code and kept in the contract);
    - `follow_up` and `other` fall back: today's planner has the conversation;
    - a value the question names (Texas, Medicaid) is a filter, matched against the column's values in code; then
-     a breakdown below the cut-off counts as `none`;
-   - a question with no period words takes the latest month, whatever Jev says of the period.
+     a breakdown below the cut-off counts as `none`, and is not scored. Words of the chosen measure and breakdown
+     are not values ("pharmacy paid" names no claim status, "provider specialty" no drug specialty);
+   - `compare_values`: the column holding two or more named values is the breakdown;
+   - `definition`: only the measure is scored (a definition has no breakdown and no period);
+   - a question with no period words takes the latest month, whatever Jev says of the period. Periods that give
+     the kind the same answer count together: for a level, rank or comparison "latest month" and "last vs prior
+     month" (both are last month's number); for a ranking's movement, "vs year ago", "trend 12m" and "year to date"
+     (compared with a year earlier);
+   - a level asked over many months ("by month this year": a period of 12 months or the year to date at or above
+     the cut-off), with level and movement together at least 0.8, is a `movement`.
 3. **The steps, by kind**, under the owner's scope and through `BIToolkit.measure` as every step is:
 
    | Kind | Steps |

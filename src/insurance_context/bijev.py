@@ -65,6 +65,15 @@ MAX_OPTIONS = 250  # Jev's limit per Choice is 255
 _TIME_VARIANT = re.compile(r"_(pm|py|yoy|yoy_pct|pct_change|ytd|qtd|mtd|ly|prior|pp|l12m|r12)(_.*)?$")
 _SEGMENT = re.compile(r"_(commercial|individual|medicaid|medicare_advantage|fully_insured|self_funded|aso|level_funded|"
                       r"65|under_65|high|low|tx|il|ok|nm|mt)$")
+_RETIRED = re.compile(r"^(zz|old|tmp|test|bak)_|_(old|bak|deprecated|backup|tmp|test|v\d+)$")
+SERIES = ("trend_12m", "year_to_date", "all")  # periods answered month by month
+# periods that give a kind the same answer, the first the one used: a single number for "last month" is the latest
+# month whether Jev hears "the latest month" or "last month against the one before"; a ranking's movement compares
+# with a year earlier whether asked "over the year", "versus last year" or "since January"
+PERIOD_ALIKE = {"level": [("latest_month", "last_vs_prior_month")], "rank": [("latest_month", "last_vs_prior_month")],
+                "compare_values": [("latest_month", "last_vs_prior_month")],
+                "rank_movement": [("vs_year_ago", "trend_12m", "year_to_date")]}
+COPY_FAMILY = 5  # a suffix this many measures share is a segment ("_hmo", "_government"), not a measure of its own
 _PERIOD_WORDS = re.compile(r"\b(month|months|year|years|ytd|quarter|week|today|yesterday|trend|trending|over time|since|"
                            r"last|prior|previous|ago|versus|vs|recent|recently|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|"
                            r"nov|dec|20\d\d)\b", re.I)
@@ -82,6 +91,17 @@ STATES = {"alabama": "AL", "alaska": "AK", "arizona": "AZ", "arkansas": "AR", "c
 
 # ------------------------------------------------------------------ the contract
 
+def copies(keys) -> set[str]:
+    """Measures that are another measure for one segment: <measure>_<suffix>, where at least COPY_FAMILY measures
+    take that suffix (total_pmpm_hmo, rx_pmpm_hmo, ...). "admits_per_1_000" stays: three measures share it."""
+    keys = set(keys)
+    split = [(b, k[len(b) + 1:], k) for k in keys for b in keys if k != b and k.startswith(b + "_")]
+    family: dict[str, set[str]] = {}
+    for b, suffix, _ in split:
+        family.setdefault(suffix, set()).add(b)
+    return {k for _, suffix, k in split if len(family[suffix]) >= COPY_FAMILY}
+
+
 def geography(columns) -> str | None:
     """The column "where" asks about: a member's state (or region) before a provider's."""
     hits = [c for c in columns if _GEOGRAPHY.search(c)]
@@ -96,10 +116,11 @@ def skeleton(analyst) -> dict:
     """The contract's options, from the capture: base measures, the analyst's columns with some of their values."""
     from .bi_agent import describe
     layer = analyst.layer
-    measures = {k: {"label": m.get("label", k), "definition": describe(layer, k)[:300]}
-                for k, m in layer.metrics.items()
-                if m.get("status") == "captured" and not m.get("hidden")
-                and not _TIME_VARIANT.search(k) and not _SEGMENT.search(k)}
+    shown = {k for k, m in layer.metrics.items() if m.get("status") == "captured" and not m.get("hidden")}
+    copy = copies(shown)
+    measures = {k: {"label": layer.metrics[k].get("label", k), "definition": describe(layer, k)[:300]}
+                for k in sorted(shown)
+                if k not in copy and not _RETIRED.search(k) and not _TIME_VARIANT.search(k) and not _SEGMENT.search(k)}
     headline = [k for k in re.findall(r"^- ([a-z0-9_]+)", analyst.prompt(), re.M) if k in measures]
     columns = {c: {"values": [str(x) for x in (v or [])[:10]]} for c, v in sorted((analyst._values or {}).items())}
     for k in measures:  # the columns each measure can be broken down by (calibration asks only those)
@@ -354,12 +375,19 @@ class Reader:
             out["change"] = dict(r.answers["change"].probabilities)
         return out
 
-    def named(self, q: str, prefer: str | None = None) -> dict:
+    def named(self, q: str, prefer: str | None = None, names: tuple = ()) -> dict:
         """Values the question names, matched against the columns' values in code: {column: [values]}. Words that
         match in several columns ("Oklahoma": a member's state, a county of that name; "OK": a member's state and a
         provider's) go to the geography or to `prefer` (the column the previous answer used); otherwise they are left
         out, as unclear."""
         low = f" {q.lower()} "
+        for n in names:  # the measure's and the breakdown's own words are not values ("pharmacy paid" names no Status)
+            words = [w for w in re.split(r"[^a-z0-9]+", str(n).lower()) if w]
+            if words:
+                low = re.sub(r"(?<![a-z0-9])" + r"[^a-z0-9]+".join(map(re.escape, words)) + r"(?![a-z0-9])", " ", low)
+                for w in words:
+                    if w not in ("pmpm", "rate", "per", "of", "the", "and", "1", "000"):
+                        low = re.sub(rf"(?<![a-z0-9]){re.escape(w)}(?![a-z0-9])", " ", low)
         hits: dict[str, list[tuple[str, object]]] = {}  # the words matched -> [(column, value)]
         for col, vals in self.values.items():
             found = []
@@ -384,6 +412,15 @@ class Reader:
                 if v not in out[c]:
                     out[c].append(v)
         return out
+
+    def names_of(self, measure: str | None, column: str | None) -> tuple:
+        """The words of a measure (its key) and of a column (its name): what the question says to name them."""
+        out = []
+        if measure:
+            out.append(measure.replace("_", " "))
+        if column and column != NONE:
+            out.append(column.split("[")[-1].rstrip("]"))
+        return tuple(out)
 
     def decide(self, q: str, probs: dict, cut: float | None = None, previous: dict | None = None,
                offer_probs: dict | None = None) -> Reading:
@@ -411,19 +448,42 @@ class Reader:
             elif change > 1 - cut:
                 r.why = f"unsure whether it also asks how it moved (Jev {change:.2f})"
                 return r
+        months_asked = top["period"][0] in SERIES and top["period"][1] >= cut and _PERIOD_WORDS.search(q)
+        level_or_series = probs["kind"].get("level", 0) + probs["kind"].get("movement", 0)
+        if top["kind"][0] in ("level", "movement") and top["kind"][1] < KIND_MIN and level_or_series >= KIND_MIN \
+                and months_asked:  # "Rx PMPM by month this year": a level over many months is a movement
+            r.kind, top["kind"] = "movement", ("movement", level_or_series)
         if top["kind"][1] < KIND_MIN:
             r.why = f"the kind of question is unclear ({top['kind'][0]} {top['kind'][1]:.2f})"
             return r
         r.measure = top["measure"][0]
-        r.filters = self.named(q, prefer=top["by"][0] if top["by"][0] != NONE else None)
+        if r.kind == "definition":  # a definition has no breakdown and no period: only the measure counts
+            if top["measure"][1] < cut:
+                r.why = f"not sure enough: measure {top['measure'][0]} {top['measure'][1]:.2f} (cut-off {cut})"
+                return r
+            r.decided, r.confidence = True, round(min(top["kind"][1], top["measure"][1]), 2)
+            return r
+        r.filters = self.named(q, prefer=top["by"][0] if top["by"][0] != NONE else None,
+                               names=self.names_of(r.measure, top["by"][0] if top["by"][1] >= cut else None))
         r.by = top["by"][0] if top["by"][1] >= cut or not r.filters else NONE
         if r.by == NONE and where >= cut and self.geography and self.geography not in r.filters:
             r.by, top["by"] = self.geography, (self.geography, where)  # "where" is the model's geography
+        if r.kind == "compare_values":  # the values compared name their column
+            several = [c for c, v in r.filters.items() if len(v) >= 2]
+            if len(several) == 1:
+                r.by = several[0]
         r.period = top["period"][0] if _PERIOD_WORDS.search(q) else "latest_month"
+        period_p = top["period"]
+        if _PERIOD_WORDS.search(q) and period_p[1] < cut:  # periods that give this kind the same answer count together
+            for group in PERIOD_ALIKE.get(r.kind, []):
+                p = sum(probs["period"].get(x, 0) for x in group)
+                if top["period"][0] in group and p >= cut:
+                    r.period, period_p = group[0], (group[0], p)
         if r.kind == "compare_values" and r.by in r.filters:
             r.filters = {c: v for c, v in r.filters.items() if c != r.by} | {r.by: r.filters[r.by]}
-        scored = {"measure": top["measure"]} | ({"by": top["by"]} if r.by == top["by"][0] else {}) | \
-            ({"period": top["period"]} if _PERIOD_WORDS.search(q) else {})
+        scored = {"measure": top["measure"]} | ({"by": top["by"]} if r.by != NONE and r.by == top["by"][0] else {}) | \
+            ({"by": top["by"]} if r.by == NONE and not r.filters and r.kind not in ("rank", "rank_movement", "compare_values")
+             else {}) | ({"period": period_p} if _PERIOD_WORDS.search(q) else {})
         low = [f"{k} {c} {p:.2f}" for k, (c, p) in scored.items() if p < cut]
         if low:
             r.why = f"not sure enough: {', '.join(low)} (cut-off {cut})"
@@ -458,7 +518,7 @@ class Reader:
         top = {k: max(v.items(), key=lambda x: x[1]) for k, v in probs.items() if k in ("measure", "by", "period")}
         used = [p]
         if change == "value":
-            named = self.named(q, prefer=next(iter(r.filters), r.by if r.by != NONE else None))
+            named = self.named(q, prefer=next(iter(r.filters), r.by if r.by != NONE else None), names=self.names_of(r.measure, None))
             if not named:
                 return None  # the change cannot be applied: read it on its own
             r.filters = {c: v for c, v in r.filters.items() if c not in named} | named

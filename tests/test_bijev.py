@@ -282,3 +282,52 @@ def test_a_follow_up_that_cannot_be_applied_is_read_on_its_own(reader):
     p = with_change("value", 0.9, kind=("rank", 0.99), measure=("rx_pmpm", 0.95), by=("Member[State]", 0.9))
     r = reader.decide("Which state has the highest Rx PMPM?", p, previous=PREV)  # "value", but no value named
     assert r.decided and (r.kind, r.measure, r.by) == ("rank", "rx_pmpm", "Member[State]") and not r.via
+
+
+def test_segment_copies_and_retired_measures_are_not_options():
+    keys = ["total_pmpm", "rx_pmpm", "admits", "er_visits", "scripts", "admits_per_1_000", "er_visits_per_1_000",
+            "scripts_per_1_000"] + [f"{b}_{s}" for b in ("total_pmpm", "rx_pmpm", "admits", "er_visits", "scripts")
+                                    for s in ("hmo", "government")]
+    assert bijev.copies(keys) == {k for k in keys if k.endswith(("_hmo", "_government"))}
+    assert bijev._RETIRED.search("zz_total_pmpm_old") and not bijev._RETIRED.search("total_pmpm")
+
+
+def test_a_named_value_settles_the_breakdown_and_compared_values_name_their_column(reader):
+    r = reader.decide("What's the readmission rate for Medicare Advantage?", probs(by=(NONE, 0.55)))
+    assert r.decided and r.by == NONE and r.filters == {"Member[Line of Business]": ["Medicare Advantage"]}
+    c = reader.decide("Compare Rx PMPM in Texas and Oklahoma", probs(kind=("compare_values", 0.95), by=(NONE, 0.54)))
+    assert c.decided and c.by == "Member[State]" and sorted(c.filters["Member[State]"]) == ["OK", "TX"]
+    assert not reader.decide("What is Total PMPM?", probs(by=(NONE, 0.55))).decided  # no value: a breakdown is unsure
+
+
+def test_a_definition_needs_only_its_measure(reader):
+    r = reader.decide("What does Rx PMPM measure?", probs(kind=("definition", 0.97), measure=("rx_pmpm", 0.9),
+                                                          by=(NONE, 0.4), period=("all", 0.3)))
+    assert r.decided and (r.kind, r.measure) == ("definition", "rx_pmpm")
+
+
+def test_periods_that_give_the_same_answer_count_together(reader):
+    p = probs(period=("last_vs_prior_month", 0.56))
+    p["period"] = {**{x: 0.0 for x in bijev.PERIODS}, "last_vs_prior_month": 0.56, "latest_month": 0.4, "all": 0.04}
+    r = reader.decide("What was Total PMPM last month?", p)
+    assert r.decided and r.period == "latest_month"
+    m = probs(kind=("movement", 0.9))
+    m["period"] = dict(p["period"])
+    assert not reader.decide("How did Total PMPM move last month?", m).decided  # a movement: they differ
+
+
+def test_a_level_over_many_months_is_a_movement(reader):
+    p = probs(kind=("level", 0.67), period=("year_to_date", 0.9))
+    p["kind"] = {**{k: 0.0 for k in bijev.KINDS}, "level": 0.67, "movement": 0.3, "other": 0.03}
+    r = reader.decide("Show Rx PMPM by month this year", p)
+    assert r.decided and (r.kind, r.period) == ("movement", "year_to_date")
+
+
+def test_the_measures_and_columns_own_words_are_not_values():
+    vals = {"'Medical Claims'[Status]": ["Paid", "Denied"], "'Pharmacy Claims'[Specialty]": ["Specialty", "Non-specialty"],
+            "Member[State]": ["OK", "TX"], "Member[Plan]": ["HMO", "PPO"], "Provider[Network Product]": ["HMO", "EPO"]}
+    r = Reader({**CONTRACT, "descriptions": {**CONTRACT["descriptions"], "columns": {c: c for c in vals}}}, vals)
+    assert r.named("Top drug classes by pharmacy paid in Texas", names=r.names_of("pharmacy_paid", None)) == {"Member[State]": ["TX"]}
+    assert r.named("Which provider specialty has the highest denial rate?",
+                   names=r.names_of("denial_rate", "Provider[Specialty]")) == {}
+    assert r.named("How many claims were denied?", names=r.names_of("claims", None)) == {"'Medical Claims'[Status]": ["Denied"]}
