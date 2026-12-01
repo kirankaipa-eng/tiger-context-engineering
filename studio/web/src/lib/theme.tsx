@@ -49,11 +49,28 @@ export function useLook() {
   };
 }
 
+/** The answer card's visuals: standard (the default) or fused, which only an install with
+    NEXT_PUBLIC_FUSED_VISUALS=on offers; each person's choice is remembered in their browser. */
+export type Visuals = "standard" | "fused";
+export const FUSED_OFFERED = process.env.NEXT_PUBLIC_FUSED_VISUALS === "on";
+export function useVisuals(): [Visuals, (v: Visuals) => void] {
+  const [v, setV] = useState<Visuals>("standard");
+  useEffect(() => {
+    const saved = read("desk-visuals");
+    if (FUSED_OFFERED && saved === "fused") setV("fused");  // eslint-disable-line react-hooks/set-state-in-effect
+    const on = (e: Event) => { const x = (e as CustomEvent).detail; if (x === "standard" || x === "fused") setV(x); };
+    window.addEventListener("desk-visuals", on);
+    return () => window.removeEventListener("desk-visuals", on);
+  }, []);
+  return [FUSED_OFFERED ? v : "standard", (x: Visuals) => { setV(x); write("desk-visuals", x); window.dispatchEvent(new CustomEvent("desk-visuals", { detail: x })); }];
+}
+
 /** The gear and its menu. `layout` only where the page has a conversation (the desk). */
 export function SettingsMenu({ look, layout, setLayout, onDark }: {
   look: ReturnType<typeof useLook>; layout?: Layout; setLayout?: (l: Layout) => void; onDark?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const [visuals, setVisuals] = useVisuals();
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!open) return;
@@ -86,6 +103,12 @@ export function SettingsMenu({ look, layout, setLayout, onDark }: {
           <div className="mt-2 flex gap-1 rounded-lg bg-[var(--d-paper)] p-1">
             {(["light", "dark", "system"] as const).map((m) => <button key={m} onClick={() => look.setMode(m)} className={seg(look.mode === m)}>{m[0].toUpperCase() + m.slice(1)}</button>)}
           </div>
+          {FUSED_OFFERED && <>
+            <div className="mt-4 text-[11px] font-semibold uppercase tracking-[.08em] text-[var(--d-muted)]">Answer visuals</div>
+            <div className="mt-2 flex gap-1 rounded-lg bg-[var(--d-paper)] p-1">
+              {([["standard", "Standard"], ["fused", "Fused (beta)"]] as const).map(([k, l]) => <button key={k} onClick={() => setVisuals(k)} aria-pressed={visuals === k} className={seg(visuals === k)}>{l}</button>)}
+            </div>
+          </>}
           {layout && setLayout && <>
             <div className="mt-4 text-[11px] font-semibold uppercase tracking-[.08em] text-[var(--d-muted)]">Conversation</div>
             <div className="mt-2 flex gap-1 rounded-lg bg-[var(--d-paper)] p-1">

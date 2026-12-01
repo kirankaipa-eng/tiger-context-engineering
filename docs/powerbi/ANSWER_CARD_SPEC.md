@@ -41,6 +41,16 @@ Above the visuals, both modes show:
 - **the answer** and its offers as buttons.
 - **a footer:** the time and the link to the steps.
 
+**Layout:**
+- The card's visuals sit two to a row. A single visual takes the whole row.
+- In any two-column grid of charts on the page ("More views", supporting charts), an odd last chart spans the
+  whole row, so none is left dangling beside a gap.
+- Labels on a dot line take the first of three rows (two below, one above) where they clear their neighbour.
+
+**The setting:** `NEXT_PUBLIC_FUSED_VISUALS=on` offers "Answer visuals: Standard / Fused (beta)" in Settings. The
+choice is remembered per browser and switches the visuals of answers already on the page. Without the flag, every
+answer is standard.
+
 ## Acceptance
 
 `tests/test_answer_card.py`:

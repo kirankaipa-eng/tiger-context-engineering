@@ -338,7 +338,8 @@ def build(kind: str, reading, fetch: Callable[[list[dict]], list[dict | None]], 
             if lt:
                 blocks["leader_trend"] = lt
     if kind == "why" and explain:
-        bridge, mix = bridge_blocks(explain, unit, fmt)
+        bridge, mix = bridge_blocks({**explain, "total_before": at.get(explain["before"], explain.get("total_before")),
+                                     "total_after": at.get(explain["now"], explain.get("total_after"))}, unit, fmt)
         if bridge:
             blocks["bridge"], blocks["mix"] = bridge, mix
         if "pair" in got and got["pair"]:
@@ -358,9 +359,11 @@ def build(kind: str, reading, fetch: Callable[[list[dict]], list[dict | None]], 
         return None
 
     if kind == "why" and explain:
-        head = {"before": {"month": explain["before"], "value": explain.get("total_before")},
-                "after": {"month": explain["now"], "value": explain.get("total_after")}}
-        value, month = explain.get("total_after"), explain["now"]
+        # the computed series, not explain's own totals: the strip and the answer quote the same numbers
+        b0 = at.get(explain["before"], explain.get("total_before"))
+        a0 = at.get(explain["now"], explain.get("total_after"))
+        head = {"before": {"month": explain["before"], "value": b0}, "after": {"month": explain["now"], "value": a0}}
+        value, month = a0, explain["now"]
     elif "rank" in blocks:
         value, month, head = blocks["rank"]["leader"]["value"], latest, {"leader": blocks["rank"]["leader"]["name"]}
     else:
@@ -383,8 +386,13 @@ def summary(card: dict) -> str:
         top = b["index"]["rows"][0]
         lines.append(f"Highest {b['index']['column']}: {top['name']} at {say(top['value'], unit, fmt)} "
                      f"({top['index']:.1f}x {card['cell']})")
+    if "rank" in b:
+        rk = b["rank"]
+        lines.append(f"{rk['leader']['label']} leads {rk['runner_up']['label']} by {say(rk['runner_up']['gap'], unit, fmt)} "
+                     f"(cite this gap; do not recompute it from rounded figures)")
     if "rect" in b:
         e = b["rect"]["effects"]
-        lines.append(f"Decomposition: {b['rect']['cost']['label']} effect {say(e['price'], 'money')}, "
-                     f"{b['rect']['util']['label']} effect {say(e['volume'], 'money')}, both {say(e['both'], 'money')}")
+        lines.append(f"Decomposition of the PMPM change: unit-cost ({b['rect']['cost']['label']}) effect "
+                     f"{say(e['price'], 'money')}, utilization ({b['rect']['util']['label']}) effect {say(e['volume'], 'money')}, "
+                     f"interaction (both moving together, not mix) {say(e['both'], 'money')}")
     return ("Also computed for the page (cite where useful):\n" + "\n".join(f"- {x}" for x in lines)) if lines else ""

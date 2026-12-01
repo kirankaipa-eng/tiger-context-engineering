@@ -26,7 +26,8 @@ import { readAsked, tileOf, writeAsked } from "@/lib/desk";
 import { colLabel, columnTypes, readable, isDimension, pbi, type PbiMetric, type Result } from "@/lib/pbi";
 import { useStudio } from "@/lib/studio";
 import { BUSINESS, PEOPLE, PLACE } from "@/lib/vocab";
-import { SettingsMenu, useLook } from "@/lib/theme";
+import { SettingsMenu, useLook, useVisuals } from "@/lib/theme";
+import { CardVisuals, Strip, type Card } from "@/components/answer-card";
 import { ThreadButton, ThreadPanel, browserThreads, type Anchor } from "@/components/chart-thread";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -323,16 +324,21 @@ async function layout(model: string, question: string, lead: ExhibitData, focus:
   return out;
 }
 
+/** In a two-column grid, an odd last chart takes the whole row: no chart left dangling beside a gap. */
+const spanLast = (xs: unknown[], i: number) => xs.length > 1 && xs.length % 2 === 1 && i === xs.length - 1;
+
 /** One question of the conversation, with what came of it. `repeat`: its pictures are all above already. */
 /** `measure`: what the turn was about, for a follow-up that names none. */
 type Turn = { id: string; question: string; answer: string; views: View[]; focus: Focus; pending?: boolean; step?: string; chat?: boolean; error?: string; repeat?: boolean; note?: string; measure?: string[]; picture?: Picture;
+  /** the server's answer card (ANSWER_CARD_SPEC.md): the strip and two visuals chosen by the question's kind */
+  card?: Card;
   /** when it was asked (ms), how long the answer took, and what the analyst did meanwhile */
   started?: number; took?: number; activity?: Activity[] };
 const newTurn = (question: string): Turn => ({ id: Math.random().toString(36).slice(2, 10), question, answer: "", views: [], focus: [], pending: true, step: "Reading the question" });
 const SLOW_STEP = "Still on it. You can keep asking";
 /** A kept turn as saved (views under `specs`); one saved before views existed opens with its answer only. */
 const fromSaved = (t: { id: string; question: string; answer: string; specs: unknown[]; focus: Focus; error?: string }): Turn =>
-  ({ id: t.id, question: t.question, answer: t.answer, focus: t.focus, error: t.error, pending: (t as any).pending, chat: (t as any).chat, note: (t as any).note, measure: (t as any).measure, picture: (t as any).picture, views: (t.specs as any[]).filter((v) => v && "queries" in v && "kind" in v) });
+  ({ id: t.id, question: t.question, answer: t.answer, focus: t.focus, error: t.error, pending: (t as any).pending, chat: (t as any).chat, note: (t as any).note, measure: (t as any).measure, picture: (t as any).picture, card: (t as any).card, views: (t.specs as any[]).filter((v) => v && "queries" in v && "kind" in v) });
 
 /** A turn's answer and its views: each runs here, re-run when its trail changes. */
 function Answer({ turn, model, labels, cache, live, step, first, setFocus, setViews, setPicture, onAsk, dates, types }: {
@@ -340,7 +346,8 @@ function Answer({ turn, model, labels, cache, live, step, first, setFocus, setVi
   setFocus: (f: Focus | ((f: Focus) => Focus)) => void; setViews: (change: (v: View[]) => View[]) => void; setPicture: (p: Picture) => void; onAsk: (q: string) => void;
   dates: string[]; types: Record<string, string>;
 }) {
-  const { question, answer, views, focus, error, picture } = turn;
+  const { question, answer, views, focus, error, picture, card } = turn;
+  const [visualSet] = useVisuals();
   // the answer's picture is the agent's own result; without one, the first chart drawn for it stands in. Beside it,
   // the answer's own chart stands alone: every other view waits under "More views" and runs only when opened
   const lead = picture ? undefined : views.find((v) => !v.table);
@@ -529,9 +536,12 @@ function Answer({ turn, model, labels, cache, live, step, first, setFocus, setVi
       <h1 className="cond mt-1 text-[22px] font-semibold leading-snug text-[var(--d-ink-2)]">{question}</h1>
       <AnswerActivity items={turn.activity ?? []} started={turn.started} took={turn.took} live={live} />
       {/* the answer leads the turn, its own picture beside it: the numbers it states, drawn as the agent computed them */}
-      <div className={`mt-4 overflow-hidden rounded-2xl border border-[var(--d-rule)] bg-[var(--d-sheet)] shadow-[0_1px_2px_rgba(0,0,0,.04)] ${picture || lead ? "grid lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]" : "max-w-4xl"}`}>
-        <div className="flex flex-col px-7 py-6">
-          <p className="mb-2 text-[12px] font-semibold uppercase tracking-[.08em] text-[var(--d-teal)]">{live && !answer ? "Working on it" : "The answer"}</p>
+      {/* with the server's card: the strip over the answer, its two visuals below (ANSWER_CARD_SPEC.md); without, the
+          answer beside its own picture as before */}
+      <div className={`mt-4 overflow-hidden rounded-2xl border border-[var(--d-rule)] bg-[var(--d-sheet)] shadow-[0_1px_2px_rgba(0,0,0,.04)] ${card ? "" : picture || lead ? "grid lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]" : "max-w-4xl"}`}>
+        {card && <Strip card={card} />}
+        <div className={`flex flex-col px-7 py-6 ${card ? "max-w-5xl" : ""}`}>
+          {!card && <p className="mb-2 text-[12px] font-semibold uppercase tracking-[.08em] text-[var(--d-teal)]">{live && !answer ? "Working on it" : "The answer"}</p>}
           <div className="text-[17px] leading-relaxed text-[var(--d-ink-2)] [&_table]:mb-4 [&_table]:w-full [&_table]:text-[15px] [&_td]:border-t [&_td]:border-[var(--d-rule)] [&_td]:py-1.5 [&_td]:pr-3 [&_td:last-child]:pr-0 [&_td:first-child]:text-[var(--d-ink)] [&_th]:pb-1.5 [&_th]:pr-3 [&_th:last-child]:pr-0 [&_th]:text-[12.5px] [&_th]:font-semibold [&_th]:text-[var(--d-muted)] [&_p]:mb-3 [&_p:last-child]:mb-0 [&>p:first-child]:text-[21px] [&>p:first-child]:font-medium [&>p:first-child]:leading-snug [&>p:first-child]:text-[var(--d-ink)] [&_strong]:font-semibold [&_strong]:text-[var(--d-ink)] [&_ul]:ml-5 [&_ul]:list-disc">
             {body ? <ReactMarkdown remarkPlugins={[remarkGfm]}>{body}</ReactMarkdown> : live ? <p className="pulse-soft text-[var(--d-muted)]">{step}…</p> : null}
           </div>
@@ -547,7 +557,7 @@ function Answer({ turn, model, labels, cache, live, step, first, setFocus, setVi
             </div>
           )}
         </div>
-        {picture ? (
+        {card ? null : picture ? (
           <figure className="flex min-w-0 flex-col border-t border-[var(--d-rule)] bg-[var(--d-paper)]/40 p-5 lg:border-l lg:border-t-0">
             <figcaption className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
               <span className="cond mr-auto text-[16px] font-semibold text-[var(--d-ink)]">{pictureTitle(picture, labels)}</span>
@@ -566,6 +576,7 @@ function Answer({ turn, model, labels, cache, live, step, first, setFocus, setVi
             onPointerDownCapture={(e) => { pointer.current = { x: e.clientX, y: e.clientY }; }}>{tile(lead, "answer")}</div>
         ) : null}
       </div>
+      {card && <CardVisuals card={card} set={visualSet} />}
       {error && <p className="mt-3 rounded-lg bg-[var(--d-rise-soft)] px-3 py-2 text-[13px] text-[var(--d-rise-ink)]">{error}</p>}
       {!live && !views.length && !error && !turn.chat && <p className="mt-3 text-[13px] text-[var(--d-muted)]">{turn.repeat ? "The pictures for this are already on the page, above." : "This answer did not come from a measure, so there is nothing to draw. Try asking about a number."}</p>}
 
@@ -602,7 +613,7 @@ function Answer({ turn, model, labels, cache, live, step, first, setFocus, setVi
           )}
           <div className={`mt-3 grid grid-cols-1 gap-4 ${supports.length > 1 ? "lg:grid-cols-2" : ""}`}
             onPointerDownCapture={(e) => { pointer.current = { x: e.clientX, y: e.clientY }; }}>
-            {supports.map((v) => tile(v, "support"))}
+            {supports.map((v, i) => spanLast(supports, i) ? <div key={v.id} className="lg:col-span-2">{tile(v, "support")}</div> : tile(v, "support"))}
             {tables.map((v) => <div key={v.id} className="lg:col-span-2">{tile(v, "support")}</div>)}
           </div>
           {more.length > 0 && (
@@ -611,7 +622,8 @@ function Answer({ turn, model, labels, cache, live, step, first, setFocus, setVi
                 className="text-[13.5px] text-[var(--d-ink-2)] hover:text-[var(--d-ink)]">{openMore ? "▾" : "▸"} More views ({more.length}): {more.map((v) => v.title).join(" · ")}</button>
               {openMore && (
                 <div className="mt-3 grid grid-cols-1 gap-4 lg:grid-cols-2"
-                  onPointerDownCapture={(e) => { pointer.current = { x: e.clientX, y: e.clientY }; }}>{more.map((v) => tile(v, "more"))}</div>
+                  onPointerDownCapture={(e) => { pointer.current = { x: e.clientX, y: e.clientY }; }}>
+                  {more.map((v, i) => spanLast(more, i) ? <div key={v.id} className="lg:col-span-2">{tile(v, "more")}</div> : tile(v, "more"))}</div>
               )}
             </div>
           )}
@@ -797,7 +809,8 @@ export default function AskPage() {
           // the agent's own total stands in for the same computation, so it need not run twice (not its
           // breakdowns: it may have kept only the top rows it showed)
           if (r.kind === "compute" && !r.by.length) cache.current.set(key(r.metrics, r.by, r.filters), { columns: r.columns, rows: r.rows, sql: r.sql ?? "", ms: r.ms, warehouse: r.warehouse ?? "", truncated: false, notes: [], footnotes: d.footnotes ?? [] });
-        } else if (e.type === "error") update(id, () => ({ error: e.data.message }));
+        } else if (e.type === "pbi_card") update(id, () => ({ card: e.data as Card }));
+        else if (e.type === "error") update(id, () => ({ error: e.data.message }));
         else if (e.type === "result") { chat = e.data.type === "chat"; answer = answer || e.data.answer || ""; update(id, (t) => ({ answer: t.answer || e.data.answer || "" })); finish(); }
       }, ctrl.signal);
       clearTimeout(soon);
@@ -856,7 +869,7 @@ export default function AskPage() {
     const list = readAsked(pbiModel), prev = list.find((x) => x.id === session), last = turns[turns.length - 1];
     // a new question is kept at once, so leaving this chat cannot lose it; its words are kept when they settle
     if (busy && prev && (prev.turns?.length ?? 1) === turns.length) return;
-    const saved = turns.map((t) => ({ id: t.id, question: t.question, answer: t.answer, specs: t.views, focus: t.focus, error: t.error, note: t.note, measure: t.measure, picture: t.picture, pending: t.pending, chat: t.chat }));
+    const saved = turns.map((t) => ({ id: t.id, question: t.question, answer: t.answer, specs: t.views, focus: t.focus, error: t.error, note: t.note, measure: t.measure, picture: t.picture, card: t.card, pending: t.pending, chat: t.chat }));
     const entry = { id: session, title: prev?.title ?? turns[0].question, question: last.question, answer: last.answer, specs: last.views, focus: last.focus, turns: saved, at: Date.now() / 1000 };
     const same = prev && (prev.turns?.length ?? 1) === turns.length;
     writeAsked(pbiModel, same ? list.map((x) => (x.id === session ? entry : x)) : [entry, ...list.filter((x) => x.id !== session)]);
