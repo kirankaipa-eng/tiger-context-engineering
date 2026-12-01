@@ -165,7 +165,7 @@ def test_measure_answers_alike_through_both_engines(shop):
                 continue
             both_refuse += 1
             continue
-        assert got[0] == (want[0] if want else got[0]) and got[2].startswith("{")
+        assert got[0] == (want[0] if want else got[0]) and got[2].startswith("-- ontiq request:") and "SELECT" in got[2]
         assert got[3][:2] == [ENGINE, "Synthetic data, not real rows."]
         if want is None:  # ontiq answers a window under one period that the layer only answers grouped by it
             period = next(d for d in where if ":" in d)
@@ -236,7 +236,7 @@ def test_the_analyst_answers_alike_on_the_demo_model(tmp_path):
         assert body(text1)[0] == body(text0)[0]  # the same rows, written the same way
         assert body(text1)[1] == ENGINE + " Synthetic data, not real rows." and rec1["footnotes"][0] == ENGINE
         assert body(text0)[1] == "Synthetic data, not real rows."  # the demo's rows are generated
-        assert json.loads(rec1["sql"])["metrics"] and rec0["sql"].lstrip().upper().startswith(("WITH", "SELECT"))
+        assert json.loads(rec1["sql"].splitlines()[0].split(":", 1)[1])["metrics"] and rec0["sql"].lstrip().upper().startswith(("WITH", "SELECT"))
 
 
 @needs_ontiq
@@ -262,7 +262,7 @@ def test_the_pages_compute_answers_through_the_engine(shop, monkeypatch):
     kit.engine = OntiqEngine(folder, layer, wh, ONTIQ)
     monkeypatch.setattr(pbi_app, "_model", lambda mid: type("M", (), {"kit": lambda self: kit, "layer": layer})())
     out = pbi_app.compute("shop", {"metrics": ["net_sales"], "by": ["Store[Type]"]})
-    assert out["sql"].startswith("{") and out["footnotes"][0] == ENGINE
+    assert out["sql"].startswith("-- ontiq request:") and out["ms"] is not None and out["footnotes"][0] == ENGINE
     assert out["columns"] == ["Store[Type]", "net_sales"]
 
 

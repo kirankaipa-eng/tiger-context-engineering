@@ -30,6 +30,7 @@ from .agent_runtime import RunContext  # tool signatures are resolved against mo
 import json
 import re
 import shutil
+import time
 from contextvars import ContextVar
 from decimal import Decimal
 from pathlib import Path
@@ -234,17 +235,19 @@ class BIToolkit:
                 top: int | None = None, order_by: str | None = None, ascending: bool = False,
                 params: dict | None = None, limit: int | None = None,
                 traced: bool = False) -> tuple[list[str], list[tuple], str, list[str]]:
-        """Metrics computed: columns, rows (at most `limit`), the query as text (SQL, or the ontiq request) and
+        """Metrics computed: columns, rows (at most `limit`), the query as text (the SQL that ran; through ontiq, its
+        SQL after a first line `-- ontiq request: {...}`) and
         notes the result must carry. ontiq answers when it is the engine and has every metric; otherwise the
         layer does, and with ontiq as the engine the notes say so (docs/powerbi/ONTIQ_SPEC.md)."""
         gaps = self.engine.unconverted(metrics) if self.engine else []
         if self.engine and not gaps:
             if charge := getattr(self.wh, "charge", None):  # a run's query budget counts ontiq's queries too
                 charge()
+            began = time.monotonic()
             cols, rows, text, notes = self.engine.query(metrics, by, where, top, order_by, ascending, params,
                                                         self.row_filters, limit)
             if traced:
-                self.last = {"sql": text, "rows": len(rows)}
+                self.last = {"sql": text, "rows": len(rows), "ms": int((time.monotonic() - began) * 1000)}
                 if self.on_query:
                     self.on_query(self.last)
             return cols, rows, text, self._footnoted(notes)
@@ -448,8 +451,8 @@ class BIToolkit:
         out += "\n\nDefinitions (captured from the Power BI measures; for your reasoning, not to repeat unless asked):\n" + "\n".join(
             f"- {k}: {describe(self.layer, k)}" for k in metrics) + \
             "".join(f"\n  - {k}: {describe(self.layer, k)}" for k in sorted(leaves - set(metrics)))
-        if sql.startswith("{"):  # ontiq answered: the request it ran
-            return out + f"\n\nontiq request:\n{sql}"
+        if sql.startswith("-- ontiq request:"):  # ontiq answered: its SQL, its request on the first line
+            return out + f"\n\nSQL (ontiq, {self.wh.dialect}):\n{sql}"
         return out + f"\n\nSQL ({self.wh.dialect}):\n{sql}"
 
     def _splits(self, metric: str, period: str) -> list[str]:

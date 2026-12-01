@@ -32,7 +32,7 @@ def test_the_benchmark_through_ontiq_answers_as_the_layer(layer, tmp_path):
                       {"Dim_Account[AccountId]": [1, 2]}, {"Dim_Benchmark[BenchmarkGroup]": "G2"},
                       {"Dim_Benchmark[BenchmarkGroup]": "G1", "Dim_Account[AccountId]": 1}):
             want, got = base.measure([metric], [], where)[1][0][-1], kit.measure([metric], [], where)
-            assert got[2].startswith("{"), (metric, where)  # ontiq answered
+            assert got[2].startswith("-- ontiq request:"), (metric, where)  # ontiq answered
             assert (got[1][0][-1] or 0) == pytest.approx(want or 0), (metric, where)  # BLANK: None or 0
     with pytest.raises(LayerError, match="ask for one Dim_Account at a time"):
         kit.measure(["bench_paid"], ["Dim_Account[Name]"])

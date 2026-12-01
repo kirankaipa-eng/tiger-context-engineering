@@ -25,6 +25,7 @@ import yaml
 
 from .bilayer import BILayer, LayerError, parse_ref
 
+ONTIQ_MARK = "-- ontiq request:"  # the first line of the text a query through ontiq returns
 _COL = re.compile(r"\{('(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_ ]*)\[([^\]]+)\]\}")
 _TIME = {"dateTime", "date"}
 
@@ -263,7 +264,9 @@ class OntiqEngine:
         foot = ["Computed by ontiq from the converted Power BI model."]
         foot += [self.said(d["message"]) for d in env.get("diagnostics", [])  # what shaped this result (K2xxx), not
                  if d.get("severity") == "warning" and str(d.get("code", "")).startswith("K2")]  # notes on the model
-        return cols, rows, json.dumps(req), foot + notes
+        # what ran: ontiq's own SQL, the request it planned on the first line (marked, so callers can tell)
+        text = f"{ONTIQ_MARK} {json.dumps(req)}\n{res.get('sql') or ''}".rstrip()
+        return cols, rows, text, foot + notes
 
     def send(self, req: dict) -> dict:
         """One request on a free session of the pool, waiting for one when all are busy."""
