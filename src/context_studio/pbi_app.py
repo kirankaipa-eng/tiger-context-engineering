@@ -292,6 +292,28 @@ def _orchestrator(m: Loaded):
     return m._orch
 
 
+def warm() -> None:
+    """Each model opened ahead of the first question: its toolkit and data, and its analyst (the catalogue, the
+    columns' values, the latest month, the Jev contract), so no one waits for them. A model that fails is said in
+    the log and opened on first use as before. WARM=off skips it."""
+    for m in models().values():
+        t = time.monotonic()
+        try:
+            m.kit()
+            if llm.configured():
+                _orchestrator(m)
+            print(f"[warm] {m.id} ready in {time.monotonic() - t:.1f}s", flush=True)
+        except Exception as exc:  # noqa: BLE001 - the first question opens it instead
+            print(f"[warm] {m.id}: {type(exc).__name__}: {exc}", flush=True)
+
+
+@app.on_event("startup")
+def _warm_on_start() -> None:
+    if os.environ.get("WARM", "on").lower() != "off":
+        import threading
+        threading.Thread(target=warm, name="warm", daemon=True).start()
+
+
 @app.post("/api/pbi/{mid}/ask")
 async def ask(mid: str, body: dict = Body(...)):
     m = _model(mid)

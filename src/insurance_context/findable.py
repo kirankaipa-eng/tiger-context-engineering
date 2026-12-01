@@ -22,6 +22,7 @@ the file is written again. Without the file the same catalog is built when the m
 from __future__ import annotations
 
 import argparse
+import functools
 import re
 from collections import Counter
 from pathlib import Path
@@ -51,11 +52,17 @@ HELPER = re.compile(r"(^|_)(id|key|flag|sort|index|title|caption|tooltip|header|
 
 def split(text: str) -> list[str]:
     """A name as words: BilledPMPM, Visits%Change_Dental and PMPMBilled all come apart, and "units" is "unit"."""
-    s = re.sub(r"YoY", " yoy ", str(text)).replace("%", " percent ").replace("$", " dollar ")
+    return list(_split(str(text)))
+
+
+@functools.lru_cache(maxsize=65536)
+def _split(text: str) -> tuple[str, ...]:
+    """split's work, kept per name: a large model's catalogue splits the same few thousand names millions of times."""
+    s = re.sub(r"YoY", " yoy ", text).replace("%", " percent ").replace("$", " dollar ")
     s = re.sub(r"(?<=\d),(?=\d{3})", "", s)  # 1,000 is one number, and a name writes it 1000
     s = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Za-z])(?=\d)", " ", s)
     s = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", s)
-    return [w[:-1] if len(w) > 3 and w.endswith("s") else w for w in re.findall(r"[a-z0-9]+", s.lower())]
+    return tuple(w[:-1] if len(w) > 3 and w.endswith("s") else w for w in re.findall(r"[a-z0-9]+", s.lower()))
 
 
 def heard(words: list[str], terms: dict | None = None) -> list[str]:
