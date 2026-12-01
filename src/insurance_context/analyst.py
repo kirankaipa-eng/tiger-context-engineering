@@ -183,9 +183,9 @@ class Analyst:
         measure asked about, and kept."""
         if not col:
             return None
-        if col == self.date_column():
+        if col == self.date_column() and self._latest:
             return self._latest
-        if col not in self._latest_by:
+        if col not in self._latest_by or self._latest_by[col] is None:  # not read yet (the warm-up still running)
             try:
                 have = [str(r[0])[:7] for r in self.kit.measure(metrics[:1], [f"{col}:month"],
                                                                 self.kit.resolve(self.scope_for(metrics[:1]))[0], limit=5000)[1]
@@ -509,6 +509,7 @@ class _Fast:
         yield self._ev("agent_status", {"agent_id": self.AGENT, "status": "active", "detail": "Jev read the question"})
         yield self._tool("jev", {"question": message})
         yield self._tool("jev", {}, f"Read as {r.said(a.labels())} in {r.ms} ms")
+        await asyncio.to_thread(a._ready.wait, 30)  # the latest month first: a plan without it would have no period
         col = a.date_for([r.measure])
         p = bijev.plan(r, col, a.latest_for(col, [r.measure]))
         results = []
