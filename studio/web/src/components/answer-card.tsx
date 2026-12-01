@@ -148,9 +148,9 @@ function TrendLine({ t, unit }: { t: Trend; unit: Unit }) {
 }
 
 /** Values on one line with labels set in two rows below, so neighbours do not collide. */
-function DotLine({ rows, at, unit, y0, max, W, L, R, refLabel }: { rows: { name: string; value: number; index?: number }[]; at?: number; unit: Unit;
-  y0: number; max: number; W: number; L: number; R: number; refLabel?: string }) {
-  const x = (v: number) => L + (v / max) * (W - L - R);
+function DotLine({ rows, at, unit, y0, max, min = 0, W, L, R, refLabel }: { rows: { name: string; value: number; index?: number }[]; at?: number; unit: Unit;
+  y0: number; max: number; min?: number; W: number; L: number; R: number; refLabel?: string }) {
+  const x = (v: number) => L + ((v - min) / (max - min)) * (W - L - R);
   const sorted = [...rows].sort((a, b) => a.value - b.value);
   // each label takes the first row where it does not touch the one before it: two below the line, then one above
   const name = (n: string) => (n.length > 18 ? n.slice(0, 17) + "…" : n);
@@ -165,8 +165,9 @@ function DotLine({ rows, at, unit, y0, max, W, L, R, refLabel }: { rows: { name:
   return (
     <g>
       <line x1={L} x2={W - R} y1={y0} y2={y0} style={{ stroke: C.rule }} strokeWidth="2" />
-      {at !== undefined && <><line x1={x(at)} x2={x(at)} y1={y0 - 34} y2={y0 + 30} style={{ stroke: C.ink }} strokeWidth="1.5" strokeDasharray="4 3" />
-        <text x={x(at)} y={y0 - 42} textAnchor="middle" style={T(12.5, 700, C.ink)}>{refLabel} {say(at, unit)}</text></>}
+      {/* the reference's label sits above the row of labels over the line, so the two never meet */}
+      {at !== undefined && <><line x1={x(at)} x2={x(at)} y1={y0 - 66} y2={y0 + 30} style={{ stroke: C.ink }} strokeWidth="1.5" strokeDasharray="4 3" />
+        <text x={x(at)} y={y0 - 72} textAnchor="middle" style={T(12.5, 700, C.ink)}>{refLabel} {say(at, unit)}</text></>}
       {sorted.map((r, i) => {
         const top = sorted.length - 1 === i, dy = rowsAt[i];
         return (
@@ -182,10 +183,14 @@ function DotLine({ rows, at, unit, y0, max, W, L, R, refLabel }: { rows: { name:
 }
 
 function IndexDots({ b, unit }: { b: Index; unit: Unit }) {
-  const W = 680, max = niceMax(Math.max(...b.rows.map((r) => r.value), b.reference.value) * 1.08);
+  const W = 680;
+  // values close together (the lowest above 60% of the highest) get an axis around them, not from zero, so they spread
+  const vals = [...b.rows.map((r) => r.value), b.reference.value], hi = Math.max(...vals), lo = Math.min(...vals);
+  const near = lo > 0.6 * hi, pad = near ? Math.max((hi - lo) * 0.35, hi * 0.02) : 0;
+  const min = near ? Math.max(0, lo - pad) : 0, max = near ? hi + pad : niceMax(hi * 1.08);
   return (
-    <svg viewBox={`0 0 ${W} 190`} width="100%" role="img" aria-label={b.title}>
-      <DotLine rows={b.rows} at={b.reference.value} refLabel={cap(b.reference.name)} unit={unit} y0={96} max={max} W={W} L={60} R={60} />
+    <svg viewBox={`0 0 ${W} 210`} width="100%" role="img" aria-label={b.title}>
+      <DotLine rows={b.rows} at={b.reference.value} refLabel={cap(b.reference.name)} unit={unit} y0={116} min={min} max={max} W={W} L={60} R={60} />
     </svg>
   );
 }

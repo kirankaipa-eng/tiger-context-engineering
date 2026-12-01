@@ -104,7 +104,7 @@ def test_a_measure_behind_a_toggle_with_no_default_is_not_among_jevs_options():
 def test_the_index_title_reads_the_column_as_words_and_says_the_total_book_once():
     idx = ac.index_block([("Large Group", 100.0), ("Mid-Market", 99.0)], "MarketSegmentCode", 100.0, "the total book",
                          "number", None)
-    assert idx["title"] == "Every market segment code sits close to the total book level"
+    assert idx["title"] == "Every market segment sits close to the total book level"
 
 
 def test_where_reads_the_geography_of_the_people_covered_before_a_providers():
@@ -119,3 +119,16 @@ def test_the_planner_card_reads_the_last_compute_not_a_refused_first_try():
     first, second = [{"metrics": ["a"], "by": ["Bridge_Date[AsOfMonthEndDate"]}], [{"metrics": ["a"], "by": []}]
     assert last_compute([("compute", {"steps": first}), ("explain", {}), ("compute", {"steps": second})]) == second
     assert last_compute([("explain", {})]) == []
+
+
+def test_a_measure_with_no_format_takes_its_unit_from_its_name():
+    assert ac.unit_of(None, "Medical PMPM, net paid total_pmpmnetpaid_medical") == "money"
+    assert ac.unit_of(None, "ER visits per 1,000 total_ervisitsperk_medical") == "number"
+    assert ac.unit_of(None, "Generic dispense %, allowed Rx total_generic_dispense_pct_pharmacy") == "percent"
+    assert ac.unit_of("#,##0", "High-cost claimants") == "number" and ac.unit_of("\\$#,0", "x") == "money"
+
+
+def test_a_code_column_gives_way_to_its_description():
+    cols = ["Dim_MarketSegment[MarketSegmentCode]", "Dim_MarketSegment[MarketSegmentDescription]", "Dim_Account[AccountName]"]
+    assert ac.breakdown_column(cols, set()) == "Dim_MarketSegment[MarketSegmentDescription]"
+    assert ac.breakdown_column(["Member[Line of Business]"], set()) == "Member[Line of Business]"

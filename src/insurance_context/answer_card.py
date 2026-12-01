@@ -39,9 +39,15 @@ RECT_TOLERANCE = 0.015  # utilization x unit cost / 12,000 within 1.5% of the PM
 
 # ------------------------------------------------------------------ figures as people say them
 
-def unit_of(fmt: str | None) -> str:
+def unit_of(fmt: str | None, name: str = "") -> str:
+    """Money, percent or a number: from the measure's format, else (a model that sets none) from its name."""
     f = fmt or ""
-    return "money" if "$" in f else "percent" if "%" in f else "number"
+    if f:
+        return "money" if "$" in f else "percent" if "%" in f else "number"
+    if re.search(r"pmpm|pepm|pmpy|paid|allowed|cost|spend|amount|billed|premium|dollar", name, re.I) \
+            and not re.search(r"per 1,?000|perk|_pct|%|percent|count|visits|admits|days", name, re.I):
+        return "money"
+    return "percent" if re.search(r"_pct\b|_pct_|%|percent", name, re.I) else "number"
 
 
 def say(v: float | None, unit: str, fmt: str | None = None) -> str:
@@ -173,7 +179,7 @@ def index_block(rows: list[tuple[str, float]], column: str, ref: float, cell: st
     times = top[1] / ref
     ref_name = cell if cell.startswith("the ") else f"the {cell}"
     title = (f"{top[0]} runs at {times:.1f}× {ref_name} level" if times >= 1.05
-             else f"Every {humanize(column).lower()} sits close to {ref_name} level")
+             else f"Every {re.sub(r' (description|desc|name|code)$', '', humanize(column).lower())} sits close to {ref_name} level")
     fused = title
     if year_ago:
         moved = ref - year_ago
@@ -265,12 +271,26 @@ def table_block(trend: dict, unit: str, fmt: str | None) -> dict:
 # ------------------------------------------------------------------ the card
 
 def breakdown_column(columns: list[str], used: set[str]) -> str | None:
-    """The column a level is split by: a line of business, else a plan, a product ... one the cell does not fix."""
+    """The column a level is split by: a line of business, else a plan, a product ... one the cell does not fix. A
+    code column gives way to its table's description or name (MarketSegmentCode -> MarketSegmentDescription), so the
+    card reads "Large Group", not "LG"."""
     for pattern in BREAKDOWN:
         for c in columns:
             if c not in used and re.search(pattern, c.split("[")[-1], re.I):
-                return c
+                return worded(c, columns, used)
     return None
+
+
+def worded(col: str, columns: list[str], used: set[str]) -> str:
+    table, name = col.split("[")[0], col.split("[")[-1].rstrip("]")
+    stem = re.sub(r"(code|cd|id)$", "", name, flags=re.I)
+    if stem == name:
+        return col
+    for suffix in ("Description", "Desc", "Name"):
+        for c in columns:
+            if c not in used and c.split("[")[0] == table and c.split("[")[-1].rstrip("]").lower() == (stem + suffix).lower():
+                return c
+    return col
 
 
 def rows_of(rec: dict | None, key_cols: list[str], metric: str) -> list[tuple]:
@@ -298,7 +318,7 @@ def build(kind: str, reading, fetch: Callable[[list[dict]], list[dict | None]], 
     m = reading.measure
     meta = layer.metrics.get(m, {})
     label, fmt = name_of(meta, m), meta.get("format")
-    unit = unit_of(fmt)
+    unit = unit_of(fmt, f"{label} {m}")
     per = f"{date_column}:month"
     filters = {c: v for c, v in (reading.filters or {}).items()}
     cell = cell_name(filters)
@@ -424,7 +444,7 @@ def build_years(kind: str, reading, fetch, *, date_column: str, latest: str, lay
     m = reading.measure
     meta = layer.metrics.get(m, {})
     label, fmt = name_of(meta, m), meta.get("format")
-    unit = unit_of(fmt)
+    unit = unit_of(fmt, f"{label} {m}")
     per = f"{date_column}:year"
     year = str(getattr(reading, "year", "") or latest[:4])
     partial = month_name(latest).split()[0] if year == latest[:4] and latest[5:7] != "12" else None
