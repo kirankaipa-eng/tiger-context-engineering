@@ -4,6 +4,25 @@ A fast-path answer (JEV_SPEC.md) streams one `pbi_card` event before its words. 
 queries the engine ran (`insurance_context/answer_card.py`); the LLM writes only the answer paragraph, and is given the
 card's comparisons so the two agree. `ANSWER_CARD=off` turns it off; the page then draws as before.
 
+## Every answer, whichever path answered
+
+The page has one layout. Neither Jev deciding nor the planner answering changes it.
+
+- **Fast path:** the card comes from Jev's reading, before the words.
+- **Planner:** the card comes from what the planner computed, sent just before its final `result`, so the page
+  receives both together. The reading is taken, in order, from:
+  1. its explain call (a why: the measure, the cell, the two months);
+  2. the step it showed (`reading_of_steps`: rank, movement or level, with its measure, breakdown, filters, period);
+  3. one structured-output LLM call (`llm.complete(..., schema=)`, a JSON schema with strict enums). It classifies the
+     answer into a kind, a measure, a column, a period and filters, each from the model's own options. A reply outside
+     them gives no card, and values not in the data are dropped. `CARD_CLASSIFIER_MODEL` (gpt-5.4).
+
+  The card says which in `via` (`planner steps` | `classifier`), and the trace's `answer.card` span records it.
+- **No card** (a greeting, a definition, a reply outside the options): the same frame. The answer is full width, and
+  the answer's own chart, if any, sits below it in the visuals' card style, never beside it.
+- **Offers** become buttons whether the answer puts them in their own paragraph or closes its last one with "Would
+  you like …?".
+
 ## The card
 
 ```

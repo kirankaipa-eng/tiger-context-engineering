@@ -501,6 +501,87 @@ class _Fast:
         return answer_card.build(r.kind, r, a.fetch, date_column=a.date_column(), latest=a._latest, layer=a.layer,
                                  columns=list(a._values or {}), explain=explain)
 
+    async def planner_card(self, message: str, t: dict) -> dict | None:
+        """The card for an answer the planner gave, so every answer looks the same: its reading from the steps the
+        planner ran (its explain, else the step it showed), else a structured-output classification of the answer,
+        held to the measures the planner computed. The card says which in `via`."""
+        from .bijev import _TIME_VARIANT, NONE, Reading, reading_of_steps
+        a = self.a
+        await asyncio.to_thread(a._ready.wait, 30)
+        steps = [(name, given or {}) for _, name, given, _ in t["steps"]]
+        shown = [s for name, given in steps if name == "compute" for s in given.get("steps", [])]
+        used = {str(k).split(":")[-1] for s in shown for k in s.get("metrics") or []}
+
+        def base(k: str) -> str:  # a prior-year or month-ago variant reads as its measure
+            plain = _TIME_VARIANT.sub("", k)
+            return plain if _TIME_VARIANT.search(k) and plain in a.layer.metrics else k
+        explain = next((g for name, g in reversed(steps) if name == "explain" and g.get("metric")), None)
+        p: dict = {}
+        if explain:
+            f = {c: (v if isinstance(v, list) else [v]) for c, v in (explain.get("filters") or {}).items() if ":" not in c}
+            same_year = str(explain.get("before", ""))[:4] == str(explain.get("now", ""))[:4]
+            reading = Reading(message, kind="why", measure=base(explain["metric"]), by=NONE, filters=f,
+                              period="last_vs_prior_month" if same_year else "vs_year_ago")
+            p, via = {"explain": {"metric": explain["metric"]}}, "planner steps"
+        elif (rd := reading_of_steps(shown, a._latest)) is not None:
+            reading = Reading(message, kind=rd["kind"], measure=base(rd["measure"]), by=rd["by"], period=rd["period"],
+                              filters=rd["filters"])
+            via = "planner steps"
+        else:
+            reading = await asyncio.to_thread(self.classify, message, t.get("answer", ""), {base(k) for k in used})
+            via = "classifier"
+        if reading is None or reading.measure not in a.layer.metrics:
+            return None
+        card = await asyncio.to_thread(self.card, reading, p)
+        if card:
+            card["via"] = via
+        return card
+
+    def classify(self, message: str, answer: str, used: set[str]):
+        """What an answer is about, by one structured-output LLM call when its steps do not say: the kind, the
+        measure, the column, the period and the values named, each from the model's own options. A measure the
+        planner did not compute is refused; a value not in the data is dropped."""
+        from . import llm
+        from .bijev import NONE, PERIODS, Reading
+        a = self.a
+        reader = self.reader()
+        pool = (list(reader.c["descriptions"]["measures"]) if reader else
+                [k for k, m in a.layer.metrics.items() if m.get("status") == "captured" and not m.get("hidden")])
+        measures = sorted(k for k in used if k in a.layer.metrics) or sorted(pool)[:250]
+        cols = sorted(a._values or {})
+        schema = {"type": "object", "additionalProperties": False, "required": ["kind", "measure", "by", "period", "filters"],
+                  "properties": {
+                      "kind": {"type": "string", "enum": ["level", "rank", "movement", "why", "compare_values", "none"]},
+                      "measure": {"type": "string", "enum": measures},
+                      "by": {"type": "string", "enum": [*cols, NONE]},
+                      "period": {"type": "string", "enum": list(PERIODS)},
+                      "filters": {"type": "array", "items": {
+                          "type": "object", "additionalProperties": False, "required": ["column", "values"],
+                          "properties": {"column": {"type": "string", "enum": cols or [NONE]},
+                                         "values": {"type": "array", "items": {"type": "string"}}}}}}}
+        names = "; ".join(f"{k}: {a.layer.metrics.get(k, {}).get('label', k)}" for k in measures)
+        prompt = (f"Question: {message}\n\nAnswer given:\n{answer[:1500]}\n\nMeasures (key: name): {names}\n\n"
+                  "What is this answer about? kind: level (one figure), rank (highest or lowest across a column), movement "
+                  "(over time), why (what drove a change), compare_values (two or more named values), none (no measure: a "
+                  "greeting, a definition). by: the column it ranks or compares across, else none. filters: the cell the "
+                  "figures are for (Member[State] = TX), values as the data spells them.")
+        try:
+            got = json.loads(llm.complete(prompt, system="You classify health-plan analytics answers. Choose only from the options.",
+                                          model=os.environ.get("CARD_CLASSIFIER_MODEL", "gpt-5.4"), timeout=30, schema=schema))
+        except Exception as exc:  # noqa: BLE001 - no reading: the answer alone, in the same layout
+            LOG.warning(f"card classifier failed: {type(exc).__name__}: {exc}")
+            return None
+        if got.get("kind") == "none" or got.get("measure") not in measures:
+            return None
+        known = {c: {str(v).lower(): v for v in vs} for c, vs in (a._values or {}).items()}
+        filters = {}
+        for f in got.get("filters") or []:
+            keep = [known[f["column"]][str(v).lower()] for v in f.get("values") or [] if str(v).lower() in known.get(f["column"], {})]
+            if keep:
+                filters[f["column"]] = keep
+        return Reading(message, kind=got["kind"], measure=got["measure"], by=got.get("by") or NONE,
+                       period=got.get("period") or "latest_month", filters=filters)
+
     def write(self, message: str, r, results: list[str]) -> str:
         """The answer from the numbers, by one LLM call (ANALYST_ANSWER_MODEL, default gpt-5.4)."""
         from . import llm
@@ -608,11 +689,28 @@ def install(kit, folder=None):
                             except Exception as exc:  # noqa: BLE001 - the planner answers instead, said in the log
                                 t["path"] = "planner (fast path failed)"
                                 LOG.warning(f"jev fast path failed, the planner answers: {type(exc).__name__}: {exc}")
+                    held = None  # the planner's result, sent after its card so the page has both together
                     async for line in inner(message, session_id=session_id, system_prompt=f"{base}\n\n{await asyncio.to_thread(a.facts)}", **kw):
                         if '"type": "result"' in line[:40] or '"type": "error"' in line[:40]:
                             d = json.loads(line).get("data") or {}
                             t["answer"] = d.get("answer") or (f"error: {d.get('message')}" if d.get("message") else t["answer"])
+                            if '"type": "result"' in line[:40] and d.get("type") != "chat":
+                                held = line
+                                continue
                         yield line
+                    if held is not None:
+                        if os.environ.get("ANSWER_CARD", "on").lower() != "off":
+                            with span("answer.card", **{"card.path": "planner"}) as sp:
+                                try:
+                                    card = await asyncio.wait_for(jev.planner_card(message, t), 25)
+                                except Exception as exc:  # noqa: BLE001 - no card: the same layout, the answer alone
+                                    card = None
+                                    LOG.warning(f"planner card skipped: {type(exc).__name__}: {exc}")
+                                mark(sp, **{"card.kind": (card or {}).get("kind"), "card.via": (card or {}).get("via"),
+                                            "card.blocks": ",".join((card or {}).get("blocks", {})) or None})
+                            if card:
+                                yield jev._ev("pbi_card", card)
+                        yield held
                 finally:
                     if jev.folder is not None:  # what the next message may follow up on: this answer's reading and its offer
                         from .bijev import offer_of, reading_of_steps

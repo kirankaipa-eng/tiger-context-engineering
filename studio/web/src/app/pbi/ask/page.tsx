@@ -171,6 +171,10 @@ const monthIn = (t: string) => monthsIn(t).at(-1);
 /** An answer's closing offer ("Would you like a split by drug class or the claim rows?") as choices to click. */
 const OFFER = /^(?:would you like|do you want|want me to|shall i|should i|i can also|if you(?:'d| would) like,? i can)\b\s*(?:me to\s*)?(.*?)\??\s*$/i;
 function offersOf(answer: string): { body: string; offers: string[] } {
+  // an offer closing the last paragraph ("... in September 2026. Would you like X?") is its own line
+  const whole = answer.trim(), lastPara = whole.split(/\n+/).at(-1) ?? "";
+  const tail = OFFER.test(lastPara.trim()) ? null : lastPara.match(/^(.*[.!])\s+((?:would you like|do you want|want me to|shall i)\b[^.!?]*\?)\s*$/i);
+  if (tail) answer = `${whole.slice(0, whole.length - lastPara.length)}${tail[1]}\n${tail[2]}`;
   const paras = answer.trim().split(/\n+/), last = paras.at(-1)?.trim() ?? "", m = last.match(OFFER);
   if (!m || paras.length < 2) return { body: answer, offers: [] };
   const offers = m[1].split(/,(?!\d)\s*(?:or\s+)?|\s+or\s+/).map((x) => x.replace(/^(a|an|the)\s+/i, "").replace(/[.?]$/, "").trim()).filter((x) => x.length > 3);
@@ -536,12 +540,12 @@ function Answer({ turn, model, labels, cache, live, step, first, setFocus, setVi
       <h1 className="cond mt-1 text-[22px] font-semibold leading-snug text-[var(--d-ink-2)]">{question}</h1>
       <AnswerActivity items={turn.activity ?? []} started={turn.started} took={turn.took} live={live} />
       {/* the answer leads the turn, its own picture beside it: the numbers it states, drawn as the agent computed them */}
-      {/* with the server's card: the strip over the answer, its two visuals below (ANSWER_CARD_SPEC.md); without, the
-          answer beside its own picture as before */}
-      <div className={`mt-4 overflow-hidden rounded-2xl border border-[var(--d-rule)] bg-[var(--d-sheet)] shadow-[0_1px_2px_rgba(0,0,0,.04)] ${card ? "" : picture || lead ? "grid lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]" : "max-w-4xl"}`}>
+      {/* one layout for every answer (ANSWER_CARD_SPEC.md): the card's strip over the answer, full width; the visuals
+          below it, the card's two when there is a card, else the answer's own chart, in the same frame */}
+      <div className="mt-4 overflow-hidden rounded-2xl border border-[var(--d-rule)] bg-[var(--d-sheet)] shadow-[0_1px_2px_rgba(0,0,0,.04)]">
         {card && <Strip card={card} />}
-        <div className={`flex flex-col px-7 py-6 ${card ? "max-w-5xl" : ""}`}>
-          {!card && <p className="mb-2 text-[12px] font-semibold uppercase tracking-[.08em] text-[var(--d-teal)]">{live && !answer ? "Working on it" : "The answer"}</p>}
+        <div className="flex max-w-5xl flex-col px-7 py-6">
+          {live && !answer && <p className="mb-2 text-[12px] font-semibold uppercase tracking-[.08em] text-[var(--d-teal)]">Working on it</p>}
           <div className="text-[17px] leading-relaxed text-[var(--d-ink-2)] [&_table]:mb-4 [&_table]:w-full [&_table]:text-[15px] [&_td]:border-t [&_td]:border-[var(--d-rule)] [&_td]:py-1.5 [&_td]:pr-3 [&_td:last-child]:pr-0 [&_td:first-child]:text-[var(--d-ink)] [&_th]:pb-1.5 [&_th]:pr-3 [&_th:last-child]:pr-0 [&_th]:text-[12.5px] [&_th]:font-semibold [&_th]:text-[var(--d-muted)] [&_p]:mb-3 [&_p:last-child]:mb-0 [&>p:first-child]:text-[21px] [&>p:first-child]:font-medium [&>p:first-child]:leading-snug [&>p:first-child]:text-[var(--d-ink)] [&_strong]:font-semibold [&_strong]:text-[var(--d-ink)] [&_ul]:ml-5 [&_ul]:list-disc">
             {body ? <ReactMarkdown remarkPlugins={[remarkGfm]}>{body}</ReactMarkdown> : live ? <p className="pulse-soft text-[var(--d-muted)]">{step}…</p> : null}
           </div>
@@ -557,8 +561,9 @@ function Answer({ turn, model, labels, cache, live, step, first, setFocus, setVi
             </div>
           )}
         </div>
-        {card ? null : picture ? (
-          <figure className="flex min-w-0 flex-col border-t border-[var(--d-rule)] bg-[var(--d-paper)]/40 p-5 lg:border-l lg:border-t-0">
+      </div>
+      {card ? <CardVisuals card={card} set={visualSet} /> : picture ? (
+          <figure className="mt-5 flex min-w-0 flex-col rounded-2xl bg-[var(--d-sheet)] p-5 shadow-[0_1px_2px_rgba(20,35,56,.06)] ring-1 ring-[var(--d-rule)]">
             <figcaption className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
               <span className="cond mr-auto text-[16px] font-semibold text-[var(--d-ink)]">{pictureTitle(picture, labels)}</span>
               {pictureKinds.length > 1 && toggle(pictureKinds.map((k) => k.kind), picture.kind, (k) => setPicture({ ...picture, kind: k, dims: pictureKinds.find((o) => o.kind === k)!.dims }))}
@@ -572,11 +577,9 @@ function Answer({ turn, model, labels, cache, live, step, first, setFocus, setVi
             </div>
           </figure>
         ) : lead ? (
-          <div className="border-t border-[var(--d-rule)] bg-[var(--d-paper)]/40 p-5 lg:border-l lg:border-t-0"
+          <div className="mt-5 rounded-2xl bg-[var(--d-sheet)] p-5 shadow-[0_1px_2px_rgba(20,35,56,.06)] ring-1 ring-[var(--d-rule)]"
             onPointerDownCapture={(e) => { pointer.current = { x: e.clientX, y: e.clientY }; }}>{tile(lead, "answer")}</div>
         ) : null}
-      </div>
-      {card && <CardVisuals card={card} set={visualSet} />}
       {error && <p className="mt-3 rounded-lg bg-[var(--d-rise-soft)] px-3 py-2 text-[13px] text-[var(--d-rise-ink)]">{error}</p>}
       {!live && !views.length && !error && !turn.chat && <p className="mt-3 text-[13px] text-[var(--d-muted)]">{turn.repeat ? "The pictures for this are already on the page, above." : "This answer did not come from a measure, so there is nothing to draw. Try asking about a number."}</p>}
 

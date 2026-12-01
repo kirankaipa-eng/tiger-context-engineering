@@ -134,9 +134,10 @@ function TrendLine({ t, unit }: { t: Trend; unit: Unit }) {
       {t.base && <line x1={L} x2={W - R} y1={y(t.base.value)} y2={y(t.base.value)} style={{ stroke: C.rise, strokeOpacity: 0.6 }} strokeDasharray="3 4" />}
       <polyline points={line} fill="none" style={{ stroke: C.mark }} strokeWidth="2.4" strokeLinejoin="round" />
       {t.base && <><circle cx={x(0)} cy={y(t.base.value)} r="4.5" style={{ fill: C.sheet, stroke: C.rise }} strokeWidth="2" />
-        <text x={x(0) + 10} y={y(t.base.value) + (y(t.base.value) > bot - 24 ? -10 : 18)} style={T(12, 600, C.rise)}>Year-ago base {say(t.base.value, unit)}</text></>}
+        <text x={x(0) + 10} y={y(t.base.value) + (y(t.base.value) > bot - 24 || (loI > 0 && loI <= 2) ? -10 : 18)} style={T(12, 600, C.rise)}>Year-ago base {say(t.base.value, unit)}</text></>}
       {hiI > 0 && hiI < pts.length - 1 && <><circle cx={x(hiI)} cy={y(t.high.value)} r="3.5" style={{ fill: C.ink }} /><text x={x(hiI)} y={y(t.high.value) - 9} textAnchor="middle" style={T(11.5, 600, C.ink)}>High {say(t.high.value, unit)}</text></>}
-      {loI > 0 && loI < pts.length - 1 && <><circle cx={x(loI)} cy={y(t.low.value)} r="3.5" style={{ fill: C.muted }} /><text x={x(loI)} y={y(t.low.value) + 18} textAnchor="middle" style={T(11.5, 600)}>Low {say(t.low.value, unit)}</text></>}
+      {loI > 0 && loI < pts.length - 1 && <><circle cx={x(loI)} cy={y(t.low.value)} r="3.5" style={{ fill: C.muted }} />
+        <text x={x(loI) + (loI <= 2 ? 8 : 0)} y={y(t.low.value) + 18} textAnchor={loI <= 2 ? "start" : "middle"} style={T(11.5, 600)}>Low {say(t.low.value, unit)}</text></>}
       <circle cx={x(pts.length - 1)} cy={y(t.now.value)} r="5" style={{ fill: C.mark }} />
       <text x={x(pts.length - 1)} y={y(t.now.value) + (hiI >= pts.length - 4 && hiI < pts.length - 1 ? 22 : -12)} textAnchor="end" style={T(13, 700, C.ink)}>{say(t.now.value, unit)}{t.yoy !== null ? ` · ${pctText(t.yoy)} YoY` : ""}</text>
       <text x={L} y={H - 8} style={T(11)}>{monthName(pts[0].month, true)}</text>
