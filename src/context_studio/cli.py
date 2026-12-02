@@ -21,7 +21,9 @@ import sys
 
 def main(argv: list[str] | None = None) -> None:
     from insurance_context.cli import utf8_console
+    from insurance_context.llm import _load_dotenv
     utf8_console()
+    _load_dotenv()  # .env before anything reads a setting (ENGINE, ANALYST_PLANNER, ...); the environment still wins
     ap = argparse.ArgumentParser(prog="ctx-studio")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init")
