@@ -86,8 +86,8 @@ uv run pytest -q                          # about a minute; all pass
 ```
 
 `.env` holds secrets and is git-ignored. [`.env.example`](.env.example) lists every variable:
-the LLM endpoint (any OpenAI-compatible one: OpenAI, OpenRouter, a company gateway), and the
-optional Databricks, GitLab and MCP server settings. Without an LLM key, everything runs except
+the LLM endpoint (any OpenAI-compatible one: OpenAI, OpenRouter, a company gateway), the Power BI
+desk (analyst, Jev, ontiq), and the optional Databricks, GitLab and MCP server settings. Without an LLM key, everything runs except
 chat, `ask` and the LLM pass of the curator and drift. Without the Power BI sample, the tests that
 need it skip and say how to get it.
 
@@ -132,6 +132,78 @@ A TMDL folder or a DirectQuery .pbix carries no rows: answers then need Databric
 
 The field guide continues from here: serving the metrics over MCP to Claude Code or Copilot, CI on
 a models repo, Databricks, security: [docs/powerbi/README.md](docs/powerbi/README.md).
+
+### Run the Power BI desk on ontiq
+
+The desk (Ask, answer cards, dashboards) over a captured model, answered by the
+[ontiq](docs/powerbi/ONTIQ_SPEC.md) engine. Five steps; the example is the sample model above.
+
+**1. Get ontiq.** Either the prebuilt x86_64 Linux binary in [vendor/ontiq/](vendor/ontiq/README.md):
+
+```bash
+unzip vendor/ontiq/ontiq-develop.zip -d build/ontiq
+tar -xzf build/ontiq/dist/ontiq-*-x86_64-linux.tar.gz -C build/ontiq
+# ONTIQ_BIN=build/ontiq/ontiq-<build>-x86_64-linux/bin/ontiq, LD_LIBRARY_PATH=build/ontiq/ontiq-<build>-x86_64-linux/lib
+```
+
+or, with access to the ontiq source, a build of your own (`cargo build --release`; on macOS point
+`DYLD_LIBRARY_PATH` at the folder with `libduckdb.dylib`).
+
+**2. Capture and convert the model.** The capture is step one of the section above; the converter
+writes `<capture>/ontiq/` (`conversion.yaml` and `<model>.ontiq.yaml`), which the server finds on its own:
+
+```bash
+uv run ictx pbi import build/pbi-sample/models/sales-returns/sales-returns.pbix --out build/pbi/sales-returns
+uv run python -m insurance_context.biossie build/pbi/sales-returns --out build/pbi/sales-returns/ontiq \
+    --ontiq "$ONTIQ_BIN" --no-powerbi-semantics
+```
+
+`--no-powerbi-semantics` is for the prebuilt binary, which predates two Power BI opt-ins
+(`compose.unreachable: repeat`, `window_cells: calendar`). With an ontiq that has them, leave it out:
+answers then match Power BI's visuals.
+
+**3. Optional: display names and Jev.** Readable measure names for answers and cards
+(`names.yaml`), and the contract for Jev, the fast path that plans the questions it is sure of:
+
+```bash
+uv run python -m insurance_context.binames build/pbi/sales-returns    # writes names.yaml (needs the LLM)
+uv run python -m insurance_context.bijev build/pbi/sales-returns      # writes jev/contract.json (needs TYPESAFE_API_KEY)
+```
+
+**4. Settings in `.env`** (see [.env.example](.env.example), "Power BI desk"). `ctx-studio` reads
+`.env` from where it starts, and the environment wins over it:
+
+```bash
+API_KEY=...                     # the LLM endpoint, as in Setup
+API_BASE_URL=https://api.openai.com/v1
+CHAT_MODEL=gpt-5-mini           # plans the questions Jev does not
+ANALYST=on
+DESK_HARNESS=on
+ANALYST_ANSWER_MODEL=gpt-5.4
+ENGINE=ontiq
+ONTIQ_BIN=build/ontiq/ontiq-<build>-x86_64-linux/bin/ontiq
+LD_LIBRARY_PATH=/abs/path/to/build/ontiq/ontiq-<build>-x86_64-linux/lib    # DYLD_LIBRARY_PATH on macOS
+# Jev: keep these two to use it, leave them out to plan every question with CHAT_MODEL
+ANALYST_PLANNER=jev
+TYPESAFE_API_KEY=...
+# Databricks: leave these out to answer from the capture's local DuckDB
+# DATABRICKS_SERVER_HOSTNAME=adb-....azuredatabricks.net
+# DATABRICKS_HTTP_PATH=/sql/1.0/warehouses/<id>
+# DATABRICKS_CLIENT_ID=...
+# DATABRICKS_CLIENT_SECRET=...
+# ONTIQ_DATABRICKS_PROFILE=<the ~/.databrickscfg profile ontiq runs as>
+```
+
+**5. Start the API and the desk**, each in its own terminal, from the repo root:
+
+```bash
+uv run ctx-studio serve --pbi build/pbi/sales-returns            # API on http://127.0.0.1:8701; --pbi repeats for more models
+cd studio/web && npm install && npm run dev                       # the desk on http://localhost:3701/pbi/ask
+```
+
+On another port, tell the desk where the API is: `ctx-studio serve ... --port 8703` and
+`NEXT_PUBLIC_STUDIO_API=http://127.0.0.1:8703 npm run dev -- -p 3703`. If the server stops with "no
+converted model", step 2 has not run for that folder; "set ONTIQ_BIN" means the path in `.env` is wrong.
 
 ## Reference clients (synthetic, fictional)
 
